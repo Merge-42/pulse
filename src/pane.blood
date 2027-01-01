@@ -1,0 +1,124 @@
+namespace bloody
+
+// Connects window input to `ui.terminal`, which draws the screen and encodes the keys.
+// Everything here is pure: the effects land in `App` and the event loop carries them out.
+
+@derive(Copy)
+priv struct Fit { w: f32, h: f32, metrics: ui.terminal.CellMetrics }
+
+priv struct Term {
+    id: str
+    serial: u64
+    pane: ui.terminal.PaneState
+    ended: bool = false
+    // Part of a line left over from a precise trackpad.
+    wheel: f32 = 0.0
+}
+
+priv const TERM_PT: f32 = 13.0
+
+// Windows reports Ctrl as the primary modifier, which Blood calls `cmd`.
+priv fn terminal_mods(m: ui.Mods) -> vt.KeyMods {
+    vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.cmd, super_key: m.ctrl }
+}
+
+priv fn terminal_key(key: ui.KeyIn) -> Option<vt.Key> {
+    .Some(match key {
+        .Tab => .Tab
+        .Enter => .Enter
+        .Escape => .Escape
+        .Backspace => .Backspace
+        .Space => .Char(32)
+        .Insert => .Insert
+        .Delete => .Delete
+        .Home => .Home
+        .End => .End
+        .PageUp => .PageUp
+        .PageDown => .PageDown
+        .Left => .Left
+        .Right => .Right
+        .Up => .Up
+        .Down => .Down
+        .F { n } => .F(n)
+        .Char { ch } => .Char(ch)
+        .Hotkey { .. } => return .None
+    })
+}
+
+// Ctrl+C copies when text is selected and Ctrl+V pastes, as in Windows Terminal.
+priv fn shortcut(key: ui.KeyIn, mods: vt.KeyMods, selected: bool) -> Option<ui.terminal.PaneInput> {
+    if !mods.ctrl || mods.alt { return .None }
+    let .Char { ch } = key else { return .None }
+    if ch == 'v' || ch == 'V' { return .Some(.Paste("")) }
+    if (ch == 'c' || ch == 'C') && (selected || mods.shift) { return .Some(.Copy) }
+    .None
+}
+
+priv fn mouse_button(b: ui.Button) -> vt.MouseButton {
+    match b { .Left => .Left, .Right => .Right, .Middle => .Middle }
+}
+
+// Moves matter only while dragging or when a program asked for the mouse.
+priv fn wants_move(pane: ui.terminal.PaneState) -> bool {
+    !(pane.drag is .None) || !(pane.term.modes().mouse_tracking is .None)
+}
+
+pub fn Term.translate(mut t: Term, e: ui.InputEvent) -> Option<ui.terminal.PaneInput> {
+    let mods = terminal_mods(e.mods)
+    let (col, row) = t.pane.metrics.hit_cell(e.x, e.y, t.pane.term.size())
+    match e.kind {
+        .Key { key, repeat } => {
+            let selected = t.pane.selection is .Some(_)
+            if shortcut(key, mods, selected) is .Some(input) { return .Some(input) }
+            let to = terminal_key(key) ?? return .None
+            let text = if key == .Space && !mods.ctrl && !mods.alt { " " } else { "" }
+            .Some(.Key(vt.KeyEvent { key: to, mods, action: if repeat { .Repeat } else { .Press }, text }))
+        }
+        .Text { text } => .Some(.Commit { text: text.clone(), composed: false })
+        .Composing { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Focus => .Some(.Focus(true))
+        .Blur => .Some(.Focus(false))
+        .Down { button, clicks } => {
+            let kind: ui.terminal.ClickKind = match (clicks - 1) % 3 { 0 => .Single, 1 => .Double, _ => .Triple }
+            .Some(.PointerDown { button: mouse_button(button), col, row, x_pt: e.x, y_pt: e.y, clicks: kind, mods })
+        }
+        .Up { button } => .Some(.PointerUp { button: mouse_button(button), col, row, x_pt: e.x, y_pt: e.y, mods })
+        .Move => .Some(.PointerMove { col, row, x_pt: e.x, y_pt: e.y, mods })
+        .Wheel { dy, precise, .. } => {
+            // One notch of a mouse wheel is 40 points and moves three lines.
+            t.wheel += if precise { dy / t.pane.metrics.cell_h } else { dy / 40.0 * 3.0 }
+            let whole = std.f32.trunc(t.wheel)
+            t.wheel -= whole
+            if whole == 0.0 { return .None }
+            .Some(.Scroll { delta_lines: whole.to_i64(), mods, col, row, x_pt: e.x, y_pt: e.y })
+        }
+        _ => .None
+    }
+}
+
+pub fn App.pane_theme(s: App) -> ui.terminal.ThemeKind {
+    if s.light { .Light } else { .Dark }
+}
+
+// Carries out what the pane asked for. Only the user's own input may touch the clipboard
+// or open a link. A program's output may only answer the terminal's questions.
+pub fn App.obey(mut s: App, actions: Vec<ui.terminal.PaneAction>, by_user: bool) {
+    for action in actions {
+        match action {
+            .SendBytes(bytes) => s.shell_box.push(.Type { bytes: bytes.clone() })
+            .ResizePty { size, .. } => s.shell_box.push(.Resize { size })
+            .CopyText(text) if by_user => s.clipboard = .Some(text.clone())
+            .RequestPaste if by_user => s.paste = true
+            .OpenLink(.Url(url)) if by_user => s.link = .Some(url.clone())
+            _ => {}
+        }
+    }
+}
+
+pub fn App.pane_input(mut s: App, input: ui.terminal.PaneInput, at_ns: u64) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let .Some(term) = std.mem.take(mut s.term) else { return }
+    if !term.ended { term.pane.handle_input(input, at_ns, mut actions) }
+    s.term = .Some(move term)
+    s.obey(actions, true)
+}

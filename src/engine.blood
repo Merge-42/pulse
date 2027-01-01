@@ -1,0 +1,365 @@
+namespace bloody
+
+// WSLC emits one object per line. Decode only the fields the GUI needs.
+// In particular, never decode Labels or the environment.
+@derive(std.Json)
+priv struct Container {
+    @std.Json(rename: "ID") id: str,
+    @std.Json(rename: "Names") name: str,
+    @std.Json(rename: "Image") image: str,
+    @std.Json(rename: "State") state: str,
+    @std.Json(rename: "Status") status: str = "",
+    @std.Json(rename: "HealthStatus") health: str = "",
+    @std.Json(rename: "Ports") ports: str = "",
+    @std.Json(rename: "Mounts") mounts: str = "",
+    @std.Json(rename: "Networks") networks: str = "",
+    @std.Json(rename: "CreatedAt") created: str = "",
+}
+
+@derive(std.Json)
+priv struct Image {
+    @std.Json(rename: "ID") id: str,
+    @std.Json(rename: "Repository") repository: str,
+    @std.Json(rename: "Tag") tag: str,
+    @std.Json(rename: "CreatedSince") created: str,
+    @std.Json(rename: "Size") size: str,
+    // How many containers use it, running or not.
+    @std.Json(rename: "Containers") containers: str = "",
+}
+
+@derive(std.Json)
+priv struct Volume {
+    @std.Json(rename: "Name") name: str,
+    @std.Json(rename: "Driver") driver: str = "",
+}
+
+@derive(std.Json)
+priv struct Usage {
+    @std.Json(rename: "ID") id: str,
+    @std.Json(rename: "CPUPerc") cpu: str,
+    @std.Json(rename: "MemUsage") memory: str,
+}
+
+@derive(Copy, Eq)
+priv enum Page { Containers, Images, Volumes }
+
+priv struct Publish { host: str, container: str }
+
+priv struct Variable { name: str, value: str }
+
+// `source` is a Windows path or a volume name.
+priv struct Mount { source: str, target: str, read_only: bool = false }
+
+priv struct RunSpec {
+    image: str,
+    name: str = "",
+    ports: Vec<Publish> = [],
+    variables: Vec<Variable> = [],
+    mounts: Vec<Mount> = [],
+    // WSLC 3.0 supports two policies: `no` and `always`.
+    restart: bool = false,
+}
+
+priv enum Change {
+    Lifecycle { op: str, id: str }
+    Run { spec: RunSpec }
+    Delete { page: Page, names: Vec<str> }
+    // Out of a container. `target` is a new file, or the folder that receives a folder.
+    Save { id: str, path: str, folder: bool, target: str }
+    // Windows files and folders into the container folder `path`.
+    Add { id: str, sources: Vec<str>, path: str }
+}
+
+priv struct Problem {
+    message: str,
+}
+
+// Worker threads call the engine, so both layers must be shareable.
+priv shareable service Engine {
+    fn containers() -> Vec<Container> fails { Problem }
+    fn images() -> Vec<Image> fails { Problem }
+    fn volumes() -> Vec<Volume> fails { Problem }
+    fn stats() -> Vec<Usage> fails { Problem }
+    fn logs(id: str) -> str fails { Problem }
+    fn files(id: str, path: str) -> Vec<Entry> fails { Problem }
+    fn change(input: Change) fails { Problem }
+}
+
+priv fn records<T: std.Json>(raw: str) -> Vec<T> fails { Problem } {
+    let rows: Vec<T> = []
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        rows.push(std.json.decode<T>(line) ?? fail Problem {
+            message: "Unrecognized WSLC output. Check wslc.exe version and refresh.",
+        })
+    }
+    move rows
+}
+
+pub fn Image.reference(image: Image) -> str {
+    if image.repository == "<none>" || image.tag == "<none>" { return image.id.clone() }
+    "${image.repository}:${image.tag}"
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_hexdigit(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_name(s: str, image: bool) -> bool {
+    if s.is_empty() || s.len() > 512 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' { continue }
+        if image && (b == '/' || b == ':' || b == '@') { continue }
+        return false
+    }
+    true
+}
+
+priv fn valid_port(s: str) -> bool {
+    if s.is_empty() || s.len() > 5 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    let n = std.num.parse_u64(s) ?? 0
+    n > 0 && n <= 65535
+}
+
+priv fn printable(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { return false }
+    }
+    true
+}
+
+// Dots and dashes are common in names such as spring.datasource.url.
+priv fn valid_variable(s: str) -> bool {
+    if s.is_empty() || !(std.text.is_ascii_alpha(s.byte(0)) || s.byte(0) == '_') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn valid_container_path(s: str) -> bool {
+    s.starts_with("/") && s.len() < 4096 && printable(s)
+}
+
+// A full Windows path: C:\folder or \\server\share.
+priv fn valid_host_path(s: str) -> bool {
+    if s.len() < 3 || !printable(s) { return false }
+    let drive = std.text.is_ascii_alpha(s.byte(0)) && s.byte(1) == ':' && (s.byte(2) == '\\' || s.byte(2) == '/')
+    if !drive && !s.starts_with("\\\\") { return false }
+    for i in 2..s.len() {
+        let b = s.byte(i)
+        if b == ':' || b == '"' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' { return false }
+    }
+    true
+}
+
+// Form fields always become individual arguments. WSLC is never run through a Windows shell.
+priv fn run_arguments(spec: RunSpec) -> Vec<str> fails { Problem } {
+    if !valid_name(spec.image, true) {
+        fail Problem { message: "Enter an image reference such as nginx:alpine." }
+    }
+    let args: Vec<str> = ["run", "--detach"]
+    if !spec.name.is_empty() {
+        if !valid_name(spec.name, false) {
+            fail Problem { message: "Use a name with letters, digits, dots, dashes or underscores." }
+        }
+        args.push("--name")
+        args.push(spec.name.clone())
+    }
+    if spec.restart {
+        args.push("--restart")
+        args.push("always")
+    }
+    for port in spec.ports {
+        if !valid_port(port.host) || !valid_port(port.container) {
+            fail Problem { message: "Enter both ports from 1 to 65535, or leave both blank." }
+        }
+        args.push("--publish")
+        args.push("127.0.0.1:${port.host}:${port.container}")
+    }
+    for variable in spec.variables {
+        if !valid_variable(variable.name) {
+            fail Problem { message: "Start each variable name with a letter, such as API_KEY." }
+        }
+        if !printable(variable.value) {
+            fail Problem { message: "The value of ${variable.name} holds a control character." }
+        }
+        args.push("--env")
+        args.push("${variable.name}=${variable.value}")
+    }
+    for mount in spec.mounts {
+        if !valid_host_path(mount.source) && !valid_name(mount.source, false) {
+            fail Problem { message: "Mount a full Windows path such as C:\\data, or a volume name." }
+        }
+        if !valid_container_path(mount.target) || mount.target.contains(":") || mount.target == "/" {
+            fail Problem { message: "Enter where ${mount.source} appears in the container, such as /data." }
+        }
+        args.push("--volume")
+        args.push("${mount.source}:${mount.target}${if mount.read_only { ":ro" } else { "" }}")
+    }
+    args.push(spec.image.clone())
+    move args
+}
+
+// The exact wslc.exe calls for a change. `Delete` and `Add` take one call per item,
+// because WSLC stops at the first item it refuses.
+priv fn calls(input: Change) -> Vec<Vec<str>> fails { Problem } {
+    match input {
+        .Lifecycle { op, id } => {
+            if op != "start" && op != "stop" && op != "restart" { fail Problem { message: "Unknown operation." } }
+            if !valid_id(id) { fail Problem { message: "Select a valid container." } }
+            [[op.clone(), id.clone()]]
+        }
+        .Run { spec } => [run_arguments(spec)?]
+        .Delete { page, names } => {
+            let all: Vec<Vec<str>> = []
+            for name in names {
+                let ok = match page {
+                    .Containers => valid_id(name)
+                    .Images => valid_name(name, true)
+                    .Volumes => valid_name(name, false)
+                }
+                if !ok { fail Problem { message: "Cannot remove $name by that name." } }
+                all.push(match page {
+                    .Containers => ["remove", name.clone()]
+                    .Images => ["image", "remove", name.clone()]
+                    .Volumes => ["volume", "remove", name.clone()]
+                })
+            }
+            move all
+        }
+        .Save { id, path, target, .. } => {
+            if !valid_id(id) || !valid_container_path(path) || !valid_host_path(target) {
+                fail Problem { message: "Choose a file in the container and a Windows folder." }
+            }
+            // Windows cannot always create a Linux link, so copy what it points to.
+            [["cp", "--quiet", "--follow-link", "$id:$path", target.clone()]]
+        }
+        .Add { id, sources, path } => {
+            let all: Vec<Vec<str>> = []
+            for source in sources {
+                if !valid_id(id) || !valid_container_path(path) || !valid_host_path(source) {
+                    fail Problem { message: "Choose Windows files and a container folder." }
+                }
+                all.push(["cp", "--quiet", source.clone(), "$id:${child_path(path, "")}"])
+            }
+            move all
+        }
+    }
+}
+
+// Keeps the reason and drops WSLC's closing advice to file a GitHub issue.
+priv fn reason(raw: str) -> str {
+    if (try raw.find(": Can't create")) is .Ok(cut) {
+        return "Windows cannot create ${raw[..cut].trim()}, which is probably a Linux link. Save the files you need one at a time."
+    }
+    let kept: Vec<str> = []
+    for line in raw.lines() {
+        let text = line.trim()
+        if text.is_empty() || text.starts_with("Error code:") || text.starts_with("If this error was unexpected") { continue }
+        kept.push(text)
+        if kept.len() == 4 { break }
+    }
+    if kept.is_empty() { "WSLC command failed." } else { std.text.join(kept, " ") }
+}
+
+priv fn wslc(move args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("wslc.exe")
+    let logs = args[0] == "logs"
+    // Downloads and copies can be large. Everything else answers quickly.
+    let seconds: u64 = if args[0] == "run" || args[0] == "cp" { 900 } else { 45 }
+    cmd.args = move args
+    if logs { cmd.stderr = .MergeStdout }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    let out = std.sys.run_bytes(cmd, 4 * 1024 * 1024) ?? fail Problem {
+        message: "Cannot launch wslc.exe. Run wslc version in a Windows terminal to check that WSL is up to date.",
+    }
+    if out.timed_out {
+        fail Problem { message: "WSLC timed out. Refresh to check the current state before retrying." }
+    }
+    if out.truncated {
+        fail Problem { message: "WSLC output exceeded the 4 MiB limit. Inspect it in a terminal." }
+    }
+    let text = std.text.from_utf8_lossy(out.stdout)
+    if !(out.status is .Code(0)) {
+        let error = if out.stderr.is_empty() { text } else { std.text.from_utf8_lossy(out.stderr) }
+        fail Problem { message: reason(error) }
+    }
+    move text
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+// WSLC would create a mistyped mount folder, and would merge into an existing one on save.
+priv fn check_host(input: Change) needs { std.sys.Fs } fails { Problem } {
+    match input {
+        .Run { spec } => {
+            for mount in spec.mounts {
+                if valid_host_path(mount.source) && !exists(mount.source) {
+                    fail Problem { message: "${mount.source} does not exist on Windows." }
+                }
+            }
+        }
+        .Save { path, folder: true, target, .. } => {
+            let name = base_name(path)
+            if exists("$target\\$name") {
+                fail Problem { message: "$target already holds $name. Choose another folder." }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub layer Engine.Live: Engine needs { std.sys.Process, std.sys.Fs } {
+    fn containers() -> Vec<Container> fails { Problem } {
+        records<Container>(wslc(["list", "--all", "--no-trunc", "--format", "json"])?)?
+    }
+
+    fn images() -> Vec<Image> fails { Problem } {
+        records<Image>(wslc(["images", "--no-trunc", "--format", "json"])?)?
+    }
+
+    fn volumes() -> Vec<Volume> fails { Problem } {
+        records<Volume>(wslc(["volume", "list", "--format", "json"])?)?
+    }
+
+    fn stats() -> Vec<Usage> fails { Problem } {
+        records<Usage>(wslc(["stats", "--no-trunc", "--format", "json"])?)?
+    }
+
+    fn logs(id: str) -> str fails { Problem } {
+        if !valid_id(id) { fail Problem { message: "Invalid container ID." } }
+        wslc(["logs", "--tail", "200", "--timestamps", id.clone()])?
+    }
+
+    fn files(id: str, path: str) -> Vec<Entry> fails { Problem } {
+        if !valid_id(id) || !valid_container_path(path) { fail Problem { message: "Invalid container path." } }
+        // The trailing slash lists the folder behind a link. The locale fixes the date format.
+        listing(wslc(["exec", "--env", "LC_ALL=C.UTF-8", id.clone(), "ls", "-lA", child_path(path, "")])?)
+    }
+
+    fn change(input: Change) fails { Problem } {
+        let all = calls(input)?
+        check_host(input)?
+        let (done, first): (u64, str) = (0, "")
+        for args in all {
+            match try wslc(args.clone()) {
+                .Ok(_) => done += 1
+                .Err(problem) => { if first.is_empty() { first = problem.message.clone() } }
+            }
+        }
+        if done == all.len() { return }
+        fail Problem { message: if all.len() == 1 { first } else { "$done of ${all.len()} done. $first" } }
+    }
+}

@@ -1,0 +1,96 @@
+namespace bloody
+
+@derive(Copy, Eq)
+priv enum EntryKind { Folder, File, Link, Other }
+
+priv struct Entry {
+    name: str,
+    kind: EntryKind,
+    size: str = "",
+    modified: str = "",
+    target: str = "",
+}
+
+priv fn child_path(folder: str, name: str) -> str {
+    if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" }
+}
+
+priv fn parent_path(path: str) -> str {
+    let cut = path.rfind("/") ?? return "/"
+    if cut == 0 { "/" } else { path[..cut].clone() }
+}
+
+// The last part of a Windows or container path.
+priv fn base_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { from = i + 1 }
+    }
+    path[from..].clone()
+}
+
+// Linux allows characters in a name that Windows does not.
+priv fn windows_name(name: str) -> str {
+    let out = name.clone()
+    for bad in ["<", ">", ":", "\"", "/", "\\", "|", "?", "*"] { out = out.replace(bad, "_") }
+    move out
+}
+
+priv fn size_label(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let (unit, scale): (str, u64) = if bytes < 1024 * 1024 { ("KB", 1024) }
+        else if bytes < 1024 * 1024 * 1024 { ("MB", 1024 * 1024) }
+        else { ("GB", 1024 * 1024 * 1024) }
+    let tenths = bytes * 10 / scale
+    if tenths >= 100 { "${tenths / 10} $unit" } else { "${tenths / 10}.${tenths % 10} $unit" }
+}
+
+priv fn next_word(line: str, mut at: u64) -> str {
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    let from = at
+    while at < line.len() && line.byte(at) != ' ' { at += 1 }
+    line[from..at].clone()
+}
+
+// Reads `ls -lA`, which BusyBox and GNU print with the same columns:
+// mode, links, owner, group, size, month, day, time, name.
+priv fn listing(raw: str) -> Vec<Entry> {
+    let rows: Vec<Entry> = []
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end()
+        let at: u64 = 0
+        let mode = next_word(line, mut at)
+        if mode.len() < 10 { continue }
+        for _ in 0..3 { let _ = next_word(line, mut at) }
+        let size = next_word(line, mut at)
+        // Devices print "major, minor" instead of a size.
+        if size.ends_with(",") { let _ = next_word(line, mut at) }
+        let (month, day, time) = (next_word(line, mut at), next_word(line, mut at), next_word(line, mut at))
+        if at + 1 >= line.len() { continue }
+        // One space ends the time, so a name keeps its own leading spaces.
+        let name = line[at + 1..].clone()
+        let target = ""
+        let kind: EntryKind = match mode.byte(0) {
+            'd' => .Folder
+            '-' => .File
+            'l' => .Link
+            _ => .Other
+        }
+        if kind == .Link {
+            if (try name.find(" -> ")) is .Ok(cut) {
+                target = name[cut + 4..].clone()
+                name = name[..cut].clone()
+            }
+        }
+        rows.push(Entry {
+            name, kind, target, modified: "$month $day $time",
+            size: if kind == .File { size_label(std.num.parse_u64(size) ?? 0) } else { "" },
+        })
+    }
+    rows.sort_by { a, b =>
+        let (left, right) = (a.kind != .Folder, b.kind != .Folder)
+        if left != right { return if left { .Greater } else { .Less } }
+        std.text.lower(a.name).cmp(std.text.lower(b.name))
+    }
+    move rows
+}

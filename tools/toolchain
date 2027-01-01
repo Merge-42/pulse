@@ -1,0 +1,40 @@
+#!/bin/sh
+# tools/toolchain host|windows
+# Assemble a compiler prefix in .native/ from the tools pinned in mise.toml.
+# Blood trusts C headers only under the prefix that holds its Clang, so each
+# target gets its own. `host` runs the tests in WSL. `windows` builds bloody.exe:
+# xwin downloads the Microsoft C runtime and Windows SDK, and asks you to accept
+# their license.
+set -eu
+target=$1
+root=$(cd "$(dirname "$0")/.." && pwd)
+out=$root/.native/$target
+clang=$(mise where clang)
+stamp="$(cksum <"$0") $clang"
+[ "$(cat "$out/stamp" 2>/dev/null || :)" = "$stamp" ] && exit 0
+
+rm -rf -- "$out"
+mkdir -p "$out/bin" "$out/include" "$out/lib"
+ln -s "$clang/lib/clang" "$out/lib/clang"
+
+case $target in
+host)
+    cc=$out/bin/clang
+    cp -rL "$clang/x86_64-conda-linux-gnu/sysroot/usr/include" "$out/include/libc"
+    flags="-nostdlibinc -idirafter \"$out/include/libc\""
+    ;;
+windows)
+    # Blood reads the target from the name of its compiler.
+    cc=$out/bin/x86_64-pc-windows-msvc-clang
+    sdk=$out/include/winsdk
+    xwin --cache-dir "$root/.cache/xwin" --crt-version 14.44.17.14 --sdk-version 10.0.26100 \
+        splat --use-winsysroot-style --preserve-ms-arch-notation --output "$sdk"
+    rm -rf -- "$root/.cache/xwin"
+    flags="--target=x86_64-pc-windows-msvc -Xmicrosoft-windows-sys-root \"$sdk\""
+    ;;
+esac
+
+printf '#!/bin/sh\nexec "%s/bin/clang" -resource-dir "%s/lib/clang/22" %s "$@"\n' \
+    "$clang" "$out" "$flags" >"$cc"
+chmod +x "$cc"
+printf '%s\n' "$stamp" >"$out/stamp"

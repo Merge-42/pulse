@@ -1,0 +1,344 @@
+namespace bloody
+
+// Runs queued jobs on this thread, the way the lanes do in the real app.
+priv fn settle(mut s: App) needs { Engine } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    for _ in 0..8 {
+        for job in std.mem.take(mut s.outbox) {
+            update(mut s, .Arrived { reply: perform(job.clone()) }, mut cmds)
+        }
+    }
+}
+
+priv fn say(mut s: App, move msg: Msg) needs { Engine } {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, move msg, mut cmds)
+    settle(mut s)
+}
+
+priv fn demo_app() -> App needs { Engine } {
+    let s = App { demo: true }
+    s.refresh()
+    settle(mut s)
+    move s
+}
+
+priv fn press(mut s: App, id: ui.Id) needs { Engine } {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+    w.input_with(mut s, .Activate { id }, view, { mut s, move msg, move cmds =>
+        update(mut s, move msg, mut cmds)
+        move cmds
+    })
+    settle(mut s)
+}
+
+priv fn in_dialog(key: str) -> ui.Id {
+    ui.key("root").child(key).child("center").child("middle").child("panel").child("buttons")
+}
+
+test "buttons in the window drive a container through its life" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        assert s.rows.len() == 6 && s.reading == 0
+        let id = s.rows[0].id.clone()
+        let actions = ui.key("root").child("page").child("rows").child(id).child("actions")
+        say(mut s, .Select { id: id.clone(), tab: .Logs })
+        assert s.selected == id && s.log.contains("products")
+        press(mut s, actions.child("stop"))
+        assert s.rows[0].state == "exited" && s.busy.is_empty()
+        assert s.toast is .Some(t) && t.text == "Stopped storefront"
+        press(mut s, actions.child("remove"))
+        assert s.dialog is .Remove { .. }
+        assert s.rows.len() == 6
+        press(mut s, in_dialog("remove").child("cancel"))
+        assert s.dialog is .Closed && s.rows.len() == 6
+        press(mut s, actions.child("remove"))
+        press(mut s, in_dialog("remove").child("submit"))
+        assert s.rows.len() == 5
+        // The inspector closes with its container.
+        assert s.selected == "" && s.dialog is .Closed
+    }
+}
+
+test "the run form explains bad input and keeps it" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .RunImage { image: "nginx:alpine" })
+        s.form.ports[0].left.set("8081")
+        press(mut s, in_dialog("run").child("submit"))
+        assert s.dialog is .Run
+        assert s.form.error.contains("both ports")
+        s.form.ports[0].right.set("80")
+        press(mut s, in_dialog("run").child("submit"))
+        assert s.dialog is .Closed && s.starting == 0
+        assert s.rows.any({ row => row.image == "nginx:alpine" && row.ports == "127.0.0.1:8081->80/tcp" })
+        assert s.form.image.value == ""
+    }
+}
+
+test "search, groups and the log filter narrow what is shown" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        s.query.set("POSTGRES")
+        assert s.rows.count({ row => s.shows(row) }) == 1
+        s.query.set("")
+        say(mut s, .Filter { group: .Stopped })
+        assert s.rows.count({ row => s.shows(row) }) == 2
+        say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Logs })
+        s.filter.set("cart")
+        assert s.log_lines().len() == 1
+        say(mut s, .Copy)
+        assert (s.clipboard ?? "").contains("/api/cart")
+    }
+}
+
+test "a failed refresh keeps the last rows and a late log is ignored" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .Arrived { reply: .Failed { job: .Containers, message: "offline" } })
+        assert s.error == "offline" && s.rows.len() == 6
+        say(mut s, .Refresh)
+        assert s.error == ""
+        say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Logs })
+        say(mut s, .Arrived { reply: .Logs { id: s.rows[1].id.clone(), text: "other" } })
+        assert !s.log.contains("other")
+        say(mut s, .Arrived { reply: .Failed { job: .Logs { id: s.rows[1].id.clone() }, message: "gone" } })
+        assert !s.log.contains("gone")
+    }
+}
+
+test "only published TCP ports can open a browser" {
+    let ports = port_list("0.0.0.0:8080->80/tcp, [::]:8080->80/tcp, 53/udp, foo:evil->80/tcp")
+    assert ports.len() == 3
+    assert ports[0].label == "8080:80" && ports[0].open == "8080"
+    assert ports[1].open == "" && ports[2].open == ""
+    assert port_list("").is_empty()
+    provide { Engine.Demo } {
+        let demo = demo_app()
+        say(mut demo, .Browse { port: "8080" })
+        assert demo.link is .None && (demo.toast is .Some(_))
+        let live = App { demo: false }
+        say(mut live, .Browse { port: "8080" })
+        assert live.link == .Some("http://localhost:8080/")
+    }
+}
+
+test "a pointer click lands on the control under it" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let id = s.rows[1].id.clone()
+        let row = ui.key("root").child("page").child("rows").child(id)
+        for target in [row.child("image"), row.child("actions").child("stop")] {
+            let .Some(r) = w.rect_of(target) else { assert false; return }
+            let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+            for event in [ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+                w.input_with(mut s, event, view, { mut s, move msg, move cmds =>
+                    update(mut s, move msg, mut cmds)
+                    move cmds
+                })
+            }
+        }
+        // The first click opened the row. The second only pressed its stop button.
+        assert s.selected == id
+        assert s.busy == [id]
+    }
+}
+
+test "following a long log shows its last line" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Logs })
+        let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let lines: Vec<str> = []
+        for i in 0..200 { lines.push("line $i") }
+        s.log_end = false
+        say(mut s, .Arrived { reply: .Logs { id: s.selected.clone(), text: std.text.join(lines, "\n") } })
+        assert s.log_end
+        w.invalidate()
+        scroll_log_to_end(mut w, 0)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let .Some(log) = w.rect_of(LOG_ID) else { assert false; return }
+        let .Some(last) = w.rect_of(LOG_ID.child("199")) else { assert false; return }
+        assert last.y >= log.y && last.y + last.h <= log.y + log.h
+        // A paused log stays where the reader left it.
+        say(mut s, .Follow)
+        s.log_end = false
+        say(mut s, .Arrived { reply: .Logs { id: s.selected.clone(), text: "new" } })
+        assert !s.log_end
+    }
+}
+
+priv fn running_folder() -> App needs { Engine } {
+    let s = demo_app()
+    say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Files })
+    move s
+}
+
+test "the run form builds lists of ports, variables and mounts" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .Ask { dialog: .Run })
+        let form = ui.key("root").child("run").child("center").child("middle").child("panel").child("form")
+        press(mut s, form.child("restart").child("action"))
+        press(mut s, form.child("variables-heading").child("add"))
+        press(mut s, form.child("mounts-heading").child("add"))
+        press(mut s, form.child("ports-heading").child("add"))
+        assert s.form.ports.len() == 2 && s.form.variables.len() == 1 && s.form.mounts.len() == 1
+        press(mut s, form.child("port-1").child("drop"))
+        press(mut s, form.child("mount-0").child("to").child("read-only").child("action"))
+        s.form.image.set("postgres:17")
+        s.form.variables[0].left.set("POSTGRES_PASSWORD")
+        s.form.variables[0].right.set(" spaced ")
+        s.form.mounts[0].source.set("new-data")
+        s.form.mounts[0].target.set("/var/lib/postgresql")
+        let spec = s.form.spec()
+        // The blank port row is ignored, and a value keeps its spaces.
+        assert spec.ports.is_empty()
+        assert spec.mounts[0].read_only
+        assert spec.restart
+        assert spec.variables[0].value == " spaced "
+        // An edit that arrives after its row was dropped changes nothing.
+        say(mut s, .DropRow { list: .Ports, ix: 9 })
+        press(mut s, in_dialog("run").child("submit"))
+        assert s.rows.any({ row => row.mounts == "new-data" })
+        say(mut s, .Show { page: .Volumes })
+        assert s.volume_users("new-data") == ["demo-1"]
+    }
+}
+
+test "a chosen Windows folder fills its mount row" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .AddRow { list: .Mounts })
+        say(mut s, .Choose { pick: .Mount { ix: 0 } })
+        assert s.pick is .Some(.Mount { ix: 0 })
+        say(mut s, .Picked { pick: .Mount { ix: 0 }, paths: ["C:\\site"] })
+        assert s.form.mounts[0].source.value == "C:\\site"
+        say(mut s, .Picked { pick: .Mount { ix: 4 }, paths: ["C:\\x"] })
+        say(mut s, .Picked { pick: .Mount { ix: 0 }, paths: [] })
+        assert s.form.mounts[0].source.value == "C:\\site"
+    }
+}
+
+priv fn shown_count(s: App) -> u64 {
+    match s.page { .Containers => s.rows.len(), .Images => s.images.len(), .Volumes => s.volumes.len() }
+}
+
+test "clean-up removes only what is stopped or unused, after a confirmation" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        let clean = ui.key("root").child("page").child("tools").child("clean")
+        for (page, before, after) in [(Page.Containers, 6u64, 4u64), (Page.Images, 8u64, 4u64), (Page.Volumes, 5u64, 2u64)] {
+            say(mut s, .Show { page })
+            assert shown_count(s) == before
+            press(mut s, clean)
+            assert s.dialog is .Remove { .. }
+            press(mut s, in_dialog("remove").child("cancel"))
+            assert shown_count(s) == before
+            press(mut s, clean)
+            press(mut s, in_dialog("remove").child("submit"))
+            assert shown_count(s) == after && s.busy.is_empty()
+            assert s.unused().is_empty()
+        }
+        assert s.volumes.map({ volume => volume.name.clone() }) == ["orders-data", "cache-data"]
+    }
+}
+
+test "volumes never look unused before the containers are known" {
+    let s = App { demo: false, page: .Volumes, volumes: [Volume { name: "data" }], volumes_loaded: true }
+    assert s.unused().is_empty()
+    s.loaded = true
+    assert s.unused().len() == 1
+}
+
+test "the file browser opens folders and explains failures" {
+    provide { Engine.Demo } {
+        let s = running_folder()
+        let list = ui.key("root").child("page").child("inspector").child("entries")
+        assert s.folder.ready && s.folder.rows[0].name == "app"
+        press(mut s, list.index(0))
+        assert s.folder.path == "/app" && s.folder.rows.any({ entry => entry.name == "package.json" })
+        press(mut s, ui.key("root").child("page").child("inspector").child("place").child("up"))
+        assert s.folder.path == "/"
+        say(mut s, .Open { path: "/entrypoint.sh" })
+        assert s.folder.error.contains("Not a directory")
+        // A slow answer for a folder already left is ignored.
+        say(mut s, .Arrived { reply: .Files { id: s.selected.clone(), path: "/old", rows: [] } })
+        assert !s.folder.error.is_empty()
+        // Another container starts at its own root.
+        say(mut s, .Select { id: s.rows[1].id.clone(), tab: .Files })
+        assert s.folder.path == "/" && s.folder.ready
+    }
+}
+
+test "copying in asks before it replaces, and the folder reloads" {
+    provide { Engine.Demo } {
+        let s = running_folder()
+        say(mut s, .Open { path: "/app" })
+        let id = s.selected.clone()
+        let pick = Pick.Add { id, path: "/app", folder: false }
+        say(mut s, .Picked { pick: pick.clone(), paths: ["C:\\new\\package.json", "C:\\new\\notes.txt"] })
+        assert s.dialog is .Replace { names, .. } && names == ["package.json"]
+        press(mut s, in_dialog("replace").child("cancel"))
+        assert s.dialog is .Closed && s.copying == 0
+        say(mut s, .Picked { pick: pick.clone(), paths: ["C:\\new\\package.json"] })
+        press(mut s, in_dialog("replace").child("submit"))
+        assert s.toast is .Some(t) && t.text == "Copied package.json into the container"
+        say(mut s, .Picked { pick, paths: ["C:\\new\\notes.txt"] })
+        assert s.copying == 0 && s.folder.ready
+    }
+}
+
+priv fn lane_of(move input: Change) -> Lane {
+    Job.Change { input, label: "" }.lane()
+}
+
+test "long copies and downloads leave the quick lane free" {
+    let id = std.text.repeat("ab", 32)
+    assert lane_of(.Lifecycle { op: "stop", id: id.clone() }) == .Quick
+    assert lane_of(.Run { spec: RunSpec { image: "nginx" } }) == .Slow
+    assert lane_of(.Save { id, path: "/x", folder: false, target: "C:\\x" }) == .Slow
+    assert Job.Stats.lane() == .Read
+}
+
+priv fn inside(inner: Option<ui.Rect>, outer: ui.Rect) -> bool {
+    let .Some(r) = inner else { return false }
+    r.w > 0.0 && r.h > 0.0 && r.x >= outer.x && r.y >= outer.y
+        && r.x + r.w <= outer.x + outer.w + 0.5 && r.y + r.h <= outer.y + outer.h + 0.5
+}
+
+test "the smallest window still fits a full run form and the file list" {
+    provide { Engine.Demo } {
+        let s = running_folder()
+        let small = ui.Rect { x: 0.0, y: 0.0, w: 900.0, h: 520.0 }
+        let w = ui.Scene.open<Msg>(1024, small.w, small.h)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let inspector = ui.key("root").child("page").child("inspector")
+        let list = inspector.child("entries")
+        assert inside(w.rect_of(inspector), small)
+        for part in [inspector.child("place").child("add-folder"), list, list.index(0).child("actions").child("save")] {
+            assert inside(w.rect_of(part), small)
+        }
+        for row in [List.Ports, List.Ports, List.Variables, List.Variables, List.Mounts, List.Mounts] { s.form.add(row) }
+        say(mut s, .Ask { dialog: .Run })
+        s.form.error = "Enter both ports from 1 to 65535, or leave both blank."
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let panel = ui.key("root").child("run").child("center").child("middle").child("panel")
+        assert inside(w.rect_of(panel), small)
+        assert inside(w.rect_of(panel.child("buttons").child("submit")), small)
+        let .Some(form) = w.rect_of(panel.child("form")) else { assert false; return }
+        for part in ["left", "right", "drop"] {
+            let .Some(r) = w.rect_of(panel.child("form").child("port-0").child(part)) else { assert false; return }
+            assert r.x >= form.x && r.x + r.w <= form.x + form.w && r.w > 20.0
+        }
+    }
+}

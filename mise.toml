@@ -1,0 +1,44 @@
+[tools]
+clang = "22.1.8"
+# Cross-builds the Windows executable: LLVM's linker, and the Microsoft C runtime and SDK.
+"conda:lld" = "22.1.8"
+"github:Jake-Shadle/xwin" = "0.10.0"
+
+[env]
+_.path = ["{{env.HOME}}/.blood/bin"]
+
+[tasks.sdk]
+description = "Fetch the Windows SDK (asks you to accept Microsoft's license once)"
+run = "tools/toolchain windows"
+raw = true
+
+[tasks.host]
+description = "Prepare the compiler that runs the tests in WSL"
+run = "tools/toolchain host"
+
+[tasks.check]
+description = "Check the package, run the tests and lint"
+depends = ["host"]
+env = { BLOOD_CC = "{{config_root}}/.native/host/bin/clang" }
+run = ["blood check", "blood test", "blood lint"]
+
+[tasks.build]
+description = "Build the Windows executable"
+depends = ["sdk"]
+env = { BLOOD_CC = "{{config_root}}/.native/windows/bin/x86_64-pc-windows-msvc-clang" }
+run = "blood build --target x86_64-pc-windows-msvc -o bloody.exe"
+
+[tasks.start]
+description = "Open Bloody for the default WSLC session"
+depends = ["build"]
+run = "./bloody.exe"
+
+[tasks.demo]
+description = "Open Bloody with simulated data and actions"
+depends = ["build"]
+run = "./bloody.exe --demo"
+
+[tasks.install]
+description = "Install Bloody for your Windows user and add it to the Start menu"
+depends = ["build"]
+run = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1"

@@ -1,0 +1,213 @@
+namespace bloody
+
+// The demo layer has no process capability. A fresh launch resets all edits.
+priv struct Sandbox {
+    rows: Vec<Container>,
+    images: Vec<Image>,
+    volumes: Vec<Volume>,
+    next: u64 = 1,
+}
+
+priv fn sample(key: str, name: str, running: bool, image: str, ports: str, mounts: str) -> Container {
+    Container {
+        id: std.text.repeat(key, 8), name: name.clone(), image: image.clone(),
+        ports: ports.clone(), mounts: mounts.clone(), networks: "bridge", created: "2026-12-05 10:15:00 UTC",
+        state: if running { "running" } else { "exited" },
+        status: if running { "Up 2 hours" } else { "Exited (0) 3 hours ago" },
+    }
+}
+
+priv fn sample_image(key: str, name: str, tag: str, mb: u64) -> Image {
+    Image {
+        id: "sha256:${std.text.repeat(key, 8)}", repository: name.clone(), tag: tag.clone(),
+        created: "2 days ago", size: "$mb MB",
+    }
+}
+
+priv fn samples() -> Sandbox {
+    Sandbox {
+        rows: [
+            sample("d184b2c7", "storefront", true, "node:22-alpine", "127.0.0.1:3000->3000/tcp", ""),
+            sample("2fc89e1d", "orders-db", true, "postgres:17", "0.0.0.0:5432->5432/tcp", "orders-data"),
+            sample("803bd40a", "session-cache", true, "redis:7-alpine", "127.0.0.1:6379->6379/tcp", "cache-data"),
+            sample("ac4e59f1", "gateway", true, "nginx:alpine", "0.0.0.0:8080->80/tcp", ""),
+            sample("f57ae2d0", "invoice-worker", false, "python:3.13-slim", "", "invoices"),
+            sample("4b281f6c", "mail-preview", false, "axllent/mailpit:latest", "", ""),
+        ]
+        images: [
+            sample_image("d184b2c7", "node", "22-alpine", 156), sample_image("2fc89e1d", "postgres", "17", 434),
+            sample_image("803bd40a", "redis", "7-alpine", 41), sample_image("ac4e59f1", "nginx", "alpine", 53),
+            sample_image("f57ae2d0", "python", "3.13-slim", 126), sample_image("4b281f6c", "axllent/mailpit", "latest", 38),
+            sample_image("91c3e7ab", "node", "20-alpine", 148), sample_image("6d02fb58", "<none>", "<none>", 97),
+        ]
+        volumes: [
+            Volume { name: "orders-data", driver: "guest" }, Volume { name: "cache-data", driver: "guest" },
+            Volume { name: "invoices", driver: "guest" }, Volume { name: "orders-data-backup", driver: "guest" },
+            Volume { name: std.text.repeat("70ec41b9", 8), driver: "guest" },
+        ]
+    }
+}
+
+priv fn in_use() -> Problem { Problem { message: "That item is in use by a container." } }
+
+priv fn Sandbox.run(mut s: Sandbox, spec: RunSpec) fails { Problem } {
+    let name = if spec.name.is_empty() { "demo-${s.next}" } else { spec.name.clone() }
+    if s.rows.any({ row => row.name == name }) { fail Problem { message: "That container name is already in use." } }
+    let id = "b"
+    id.push_u64_pad_start(s.next, 11, std.text.Char('0'))
+    id.push(std.text.repeat("0", 52))
+    s.next += 1
+    let volumes: Vec<str> = []
+    for mount in spec.mounts {
+        if !valid_name(mount.source, false) { continue }
+        volumes.push(mount.source.clone())
+        if !s.volumes.any({ volume => volume.name == mount.source }) {
+            s.volumes.push(Volume { name: mount.source.clone(), driver: "guest" })
+        }
+    }
+    s.rows.push(Container {
+        id, name, image: spec.image.clone(), state: "running", status: "Up just now",
+        ports: std.text.join(spec.ports.map({ port => "127.0.0.1:${port.host}->${port.container}/tcp" }), ", "),
+        mounts: std.text.join(volumes, ","), networks: "bridge", created: "Just now",
+    })
+}
+
+priv fn Sandbox.remove(mut s: Sandbox, page: Page, name: str) fails { Problem } {
+    match page {
+        .Containers => for i in 0..s.rows.len() {
+            if s.rows[i].id != name { continue }
+            if s.rows[i].state == "running" { fail Problem { message: "Stop the container first." } }
+            let _ = s.rows.try_remove(i)
+            return
+        }
+        .Images => for i in 0..s.images.len() {
+            if s.images[i].reference() != name { continue }
+            if s.rows.any({ row => row.image == name }) { fail in_use() }
+            let _ = s.images.try_remove(i)
+            return
+        }
+        .Volumes => for i in 0..s.volumes.len() {
+            if s.volumes[i].name != name { continue }
+            if s.rows.any({ row => row.volumes().contains(name) }) { fail in_use() }
+            let _ = s.volumes.try_remove(i)
+            return
+        }
+    }
+    fail Problem { message: "$name no longer exists." }
+}
+
+priv fn Sandbox.simulate(mut s: Sandbox, input: Change) fails { Problem } {
+    // The same validation as the live layer.
+    let _ = calls(input)?
+    match input {
+        .Run { spec } => s.run(spec)?
+        .Delete { page, names } => { for name in names { s.remove(page, name)? } }
+        .Lifecycle { op, id } => {
+            for i in 0..s.rows.len() {
+                if s.rows[i].id != id { continue }
+                s.rows[i].state = if op == "stop" { "exited" } else { "running" }
+                s.rows[i].status = if op == "stop" { "Exited (0) just now" } else { "Up just now" }
+                return
+            }
+            fail Problem { message: "Container no longer exists." }
+        }
+        .Save { .. } | .Add { .. } => {}
+    }
+}
+
+priv const DEMO_ROOT: str = "drwxr-xr-x 1 root root 4096 Dec 5 10:15 app\ndrwxr-xr-x 1 root root 4096 Dec 5 10:15 etc\nlrwxrwxrwx 1 root root 7 Dec 5 10:15 bin -> usr/bin\n-rw-r--r-- 1 root root 312 Dec 5 10:15 entrypoint.sh\n"
+priv const DEMO_APP: str = "drwxr-xr-x 1 root root 4096 Dec 5 10:15 public\ndrwxr-xr-x 1 root root 4096 Dec 5 10:15 src\n-rw-r--r-- 1 root root 418 Dec 5 10:15 Dockerfile\n-rw-r--r-- 1 root root 1184 Dec 5 10:15 package.json\n-rw-r--r-- 1 root root 263718 Dec 5 10:15 package-lock.json\n"
+
+pub layer Engine.Demo: Engine {
+    let sandbox: std.sync.Mutex<Sandbox> = std.sync.Mutex.new(samples())
+
+    fn containers() -> Vec<Container> {
+        sandbox.with { s => s.rows.clone() }
+    }
+
+    fn images() -> Vec<Image> {
+        sandbox.with { s =>
+            let rows = s.images.clone()
+            for i in 0..rows.len() {
+                let name = rows[i].reference()
+                rows[i].containers = "${s.rows.count { row => row.image == name }}"
+            }
+            move rows
+        }
+    }
+
+    fn volumes() -> Vec<Volume> {
+        sandbox.with { s => s.volumes.clone() }
+    }
+
+    fn stats() -> Vec<Usage> {
+        let cpu = ["2.41%", "0.83%", "0.16%", "0.04%"]
+        let memory = ["148 MiB", "87 MiB", "12 MiB", "6 MiB"]
+        sandbox.with { s =>
+            let rows: Vec<Usage> = []
+            for i in 0..s.rows.len() {
+                if s.rows[i].state == "running" {
+                    rows.push(Usage {
+                        id: s.rows[i].id.clone(), cpu: cpu[i % 4].clone(), memory: memory[i % 4].clone(),
+                    })
+                }
+            }
+            move rows
+        }
+    }
+
+    fn logs(id: str) -> str fails { Problem } {
+        let found: Option<str> = sandbox.with { s =>
+            for row in s.rows {
+                if row.id == id {
+                    let name = row.name
+                    let log = "10:15:01  INFO   Starting $name\n10:15:01  INFO   Configuration loaded\n"
+                    if row.state == "running" {
+                        log.push("10:15:02  INFO   Ready to accept connections\n")
+                        if name == "storefront" {
+                            log.push("10:16:37  GET    /products                 200  24ms\n10:16:40  GET    /api/cart                 200   8ms\n")
+                        }
+                    } else {
+                        log.push("10:18:43  INFO   Process exited with code 0\n")
+                    }
+                    return .Some(move log)
+                }
+            }
+            .None
+        }
+        found ?? fail Problem { message: "Container no longer exists." }
+    }
+
+    fn files(_id: str, path: str) -> Vec<Entry> fails { Problem } {
+        match path {
+            "/" => listing(DEMO_ROOT)
+            "/app" => listing(DEMO_APP)
+            "/entrypoint.sh" => fail Problem { message: "ls: /entrypoint.sh/: Not a directory" }
+            _ => []
+        }
+    }
+
+    fn change(input: Change) fails { Problem } {
+        let result: Result<(), Problem> = sandbox.with { mut s => try s.simulate(input) }
+        result?
+    }
+}
+
+test "the demo exercises the engine interface in isolation" {
+    provide { Engine.Demo } {
+        let id = Engine.containers()?[0].id.clone()
+        let gone = Change.Delete { page: .Containers, names: [id.clone()] }
+        assert Engine.stats()?.len() == 4
+        assert (try Engine.change(gone)).is_err()
+        Engine.change(.Lifecycle { op: "stop", id: id.clone() })?
+        assert Engine.logs(id)?.contains("exited")
+        Engine.change(gone)?
+        Engine.change(.Run { spec: RunSpec { image: "nginx", mounts: [Mount { source: "site", target: "/srv" }] } })?
+        assert Engine.containers()?.len() == 6
+        assert Engine.volumes()?.any { volume => volume.name == "site" }
+        // The image lost its only container, and a volume in use stays.
+        Engine.change(.Delete { page: .Images, names: ["node:22-alpine"] })?
+        assert (try Engine.change(.Delete { page: .Volumes, names: ["site"] })).is_err()
+        assert Engine.images()?.len() == 7
+    }
+}

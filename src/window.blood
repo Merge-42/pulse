@@ -1,0 +1,442 @@
+namespace bloody
+
+// Segoe MDL2 Assets ships with Windows 10 and 11 and holds the glyphs below.
+priv const FACE_ICON: u8 = ui.FACE_USER
+priv const ICON_FONT: str = "Segoe MDL2 Assets"
+
+priv const PLAY: str = "\u{E768}"
+priv const STOP: str = "\u{E71A}"
+priv const REFRESH: str = "\u{E72C}"
+priv const TRASH: str = "\u{E74D}"
+priv const TERMINAL: str = "\u{E756}"
+priv const COPY: str = "\u{E8C8}"
+priv const CLOSE: str = "\u{E711}"
+priv const SUN: str = "\u{E706}"
+priv const UP: str = "\u{E74A}"
+priv const SAVE: str = "\u{E74B}"
+priv const EXPAND: str = "\u{E740}"
+priv const SHRINK: str = "\u{E73F}"
+priv const FOLDER: str = "\u{F12B}"
+priv const DOCUMENT: str = "\u{E8A5}"
+priv const LINK: str = "\u{E71B}"
+
+priv const W_STATE: f32 = 96.0
+priv const W_PORTS: f32 = 150.0
+priv const W_CPU: f32 = 64.0
+priv const W_MEMORY: f32 = 86.0
+priv const W_ACTIONS: f32 = 116.0
+priv const W_USED: f32 = 100.0
+
+// Styles live for one frame. Building the shared ones once keeps rows cheap.
+priv struct Look {
+    kit: ui.tokens.Theme
+    c: ui.Theme
+    good: ui.Color
+    strong: ui.StyleId
+    body: ui.StyleId
+    muted: ui.StyleId
+    small: ui.StyleId
+    mono: ui.StyleId
+    link: ui.StyleId
+    icon: ui.StyleId
+}
+
+priv fn Look.new(mut v: ui.View<Msg>, light: bool) -> Look {
+    let kit: ui.tokens.Theme = if light { .Light } else { .Dark }
+    let c = ui.kit.kit_theme(kit)
+    let good = if light { ui.Color.from_rgb(0x15803d, 1.0) } else { ui.Color.from_rgb(0x4ade80, 1.0) }
+    let blue = if light { ui.Color.from_rgb(0x1d4ed8, 1.0) } else { ui.Color.from_rgb(0x93c5fd, 1.0) }
+    let hover = ui.Color.over_srgb(c.surface, c.text, 0.10)
+    Look {
+        kit, good,
+        strong: v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+        body: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.text) })
+        muted: v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+        small: v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c.muted) })
+        mono: v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(c.muted) })
+        link: v.style(ui.Style {
+            font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(blue), radius: 4.0
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), pad: ui.Insets.xy(5.0, 2.0)
+        })
+        icon: v.style(ui.Style {
+            font: ui.Font.aligned(14.0, FACE_ICON, .Center), color: .Some(c.muted), hover_color: .Some(c.text)
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), radius: 6.0, pad: ui.Insets.zero()
+        })
+        c: move c
+    }
+}
+
+priv fn icon(mut v: ui.View<Msg>, look: Look, key: str, glyph: str, label: str, move msg: Msg) {
+    v.button_box(key, glyph, .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, look.icon, move msg)
+    v.describe_label(label)
+}
+
+// An empty field keeps the theme's muted placeholder color.
+priv fn hint_color(f: ui.TextField, look: Look) -> Option<ui.Color> {
+    if f.value.is_empty() { .None } else { .Some(look.c.text) }
+}
+
+priv fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, style: ui.StyleId) {
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, style)
+}
+
+priv fn display_id(id: str) -> str {
+    let raw = if id.starts_with("sha256:") { id[7..].clone() } else { id.clone() }
+    if raw.len() <= 12 { return move raw }
+    raw[..raw.floor_char_boundary(12)].clone()
+}
+
+priv struct Port {
+    label: str
+    // Empty when the mapping cannot be opened as http://localhost:PORT.
+    open: str = ""
+}
+
+priv fn port_list(ports: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for entry in ports.split(",") {
+        if entry.trim().is_empty() { continue }
+        let mapping = entry.trim().split("->")
+        let left = mapping[0].split(":")
+        let host = left[left.len() - 1].clone()
+        if mapping.len() == 2 && valid_port(host) && mapping[1].ends_with("/tcp") {
+            let inner = mapping[1].split("/")[0].clone()
+            // WSLC lists IPv4 and IPv6 bindings of one port separately.
+            if out.any({ port => port.open == host }) { continue }
+            out.push(Port { label: "$host:$inner", open: host })
+        } else {
+            out.push(Port { label: entry.trim() })
+        }
+    }
+    move out
+}
+
+priv fn state_label(row: Container) -> str {
+    match row.state {
+        "running" => "Running"
+        "exited" | "stopped" => "Stopped"
+        "created" => "Created"
+        _ => row.state.clone()
+    }
+}
+
+priv fn view(s: App, mut v: ui.View<Msg>) {
+    let look = Look.new(mut v, s.light)
+    let root = v.style(ui.Style { bg: .Some(look.c.bg) })
+    // Later children of a stack cover earlier ones: the page, then the toast, then a dialog.
+    v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v => page(s, look, mut v) }
+        if s.toast is .Some(t) {
+            v.col("toasts", ui.Box { h: .Fill, pad: ui.Insets.all(18.0) }) { mut v =>
+                v.space()
+                v.row("line", ui.Box { justify: .Center }) { mut v =>
+                    ui.kit.toast(mut v, "toast", t.tone, t.text, "Dismiss", look.kit, .Some(.Fade { serial: t.serial }))
+                    v.describe_live_polite()
+                }
+            }
+        }
+        match s.dialog {
+            .Closed => {}
+            .Run => run_dialog(s, look, mut v)
+            .Remove { page, items } => remove_dialog(page, items, look, mut v)
+            .Replace { input, names } => replace_dialog(input, names, look, mut v)
+        }
+    }
+    v.key(.Char { ch: '/' }, ui.Mods {}, .Search)
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .Refresh)
+    v.key(.Escape, ui.Mods {}, .Back)
+}
+
+priv fn page(s: App, look: Look, mut v: ui.View<Msg>) {
+    header(s, look, mut v)
+    ui.kit.divider_h(mut v, "line", look.kit)
+    tools(s, look, mut v)
+    if !s.error.is_empty() {
+        v.row("problem", ui.Box { pad: ui.Insets { left: 20.0, right: 20.0, bottom: 10.0 } }) { mut v =>
+            ui.kit.callout(mut v, "callout", .Danger, "WSLC did not answer", s.error, look.kit)
+        }
+    }
+    if !s.expanded {
+        match s.page {
+            .Containers => containers(s, look, mut v)
+            .Images => images(s, look, mut v)
+            .Volumes => volumes(s, look, mut v)
+        }
+    }
+    if !s.selected.is_empty() { inspector(s, look, mut v) }
+}
+
+priv fn header(s: App, look: Look, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(look.c.surface), pad: ui.Insets.xy(20.0, 11.0) })
+    v.row("header", ui.Box { align: .Center, gap: 12.0, style: bar }) { mut v =>
+        let brand = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(look.c.text) })
+        v.text("brand", "Bloody", brand)
+        let page: u64 = match s.page { .Containers => 0, .Images => 1, .Volumes => 2 }
+        ui.kit.segments(mut v, "pages", ["Containers", "Images", "Volumes"], page, 300.0, look.kit) { i =>
+            .Show { page: if i == 0 { .Containers } else if i == 1 { .Images } else { .Volumes } }
+        }
+        v.space()
+        if s.starting + s.copying > 0 {
+            ui.kit.spinner(mut v, "spin", 14.0, look.c.muted)
+            v.text("working", if s.starting > 0 { "Starting a container…" } else { "Copying…" }, look.small)
+        }
+        if s.demo {
+            ui.kit.badge(mut v, "mode", "Demo · simulated data", .Warn, look.kit)
+        } else if !s.error.is_empty() {
+            ui.kit.badge(mut v, "mode", "WSLC unavailable", .Danger, look.kit)
+        } else {
+            ui.kit.badge(mut v, "mode", if s.loaded { "WSLC connected" } else { "Connecting…" }, .Ok, look.kit)
+        }
+        icon(mut v, look, "refresh", REFRESH, "Refresh", .Refresh)
+        icon(mut v, look, "theme", SUN, "Switch between light and dark", .Theme)
+        ui.kit.button(mut v, "new", "Run container", ui.kit.ButtonStyle { kind: .Primary }, look.kit, .Ask { dialog: .Run })
+    }
+}
+
+priv fn tools(s: App, look: Look, mut v: ui.View<Msg>) {
+    v.row("tools", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+        let field = v.style(ui.Style {
+            bg: .Some(look.c.surface), color: hint_color(s.query, look), border_w: 1.0, border: .Some(look.c.border)
+            radius: 6.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+        let hint = match s.page {
+            .Containers => "Search containers  /"
+            .Images => "Search images  /"
+            .Volumes => "Search volumes  /"
+        }
+        v.text_field("query", hint, s.query, ui.FieldSpec { w: .Fixed { pt: 260.0 }, style: field }) { move change =>
+            .Typed { into: .Query, change }
+        }
+        if s.page == .Containers {
+            let running = s.rows.count { row => row.state == "running" }
+            let labels = ["All ${s.rows.len()}", "Running $running", "Stopped ${s.rows.len() - running}"]
+            let choice: u64 = match s.group { .All => 0, .Running => 1, .Stopped => 2 }
+            ui.kit.segments(mut v, "groups", labels, choice, 300.0, look.kit) { i =>
+                .Filter { group: if i == 0 { .All } else if i == 1 { .Running } else { .Stopped } }
+            }
+        }
+        v.space()
+        let unused = s.unused()
+        if !unused.is_empty() {
+            let what = if s.page == .Containers { "stopped" } else { "unused" }
+            let label = "Remove ${unused.len()} $what"
+            let ask = Dialog.Remove { page: s.page, items: move unused }
+            ui.kit.button(mut v, "clean", label, ui.kit.ButtonStyle {}, look.kit, .Ask { dialog: move ask })
+        }
+    }
+}
+
+priv fn columns(look: Look, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.row("columns", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 6.0 } }) { mut v =>
+        body(mut v)
+    }
+    ui.kit.divider_h(mut v, "columns-line", look.kit)
+}
+
+priv fn empty(s: App, look: Look, mut v: ui.View<Msg>, title: str, detail: str, offer: bool) {
+    let filtered = !s.query.value.is_empty() || s.group != .All
+    if filtered && offer {
+        ui.kit.empty_state(mut v, "empty", "", "No matches", "Try another search or filter.", "", look.kit, .None)
+    } else {
+        ui.kit.empty_state(mut v, "empty", "", title, detail, "Run an image", look.kit, .Some(.Ask { dialog: .Run }))
+    }
+}
+
+priv fn containers(s: App, look: Look, mut v: ui.View<Msg>) {
+    if !s.loaded {
+        if s.error.is_empty() {
+            ui.kit.empty_state(mut v, "loading", "", "Loading containers…", "", "", look.kit, .None)
+        } else {
+            v.space()
+        }
+        return
+    }
+    let rows = s.rows.filter { row => s.shows(row) }
+    if rows.is_empty() {
+        empty(s, look, mut v, "No containers yet", "Run an image to see your first WSLC container here.", !s.rows.is_empty())
+        return
+    }
+    columns(look, mut v) { mut v =>
+        v.text_box("name", "Name", .Fill, .Hug, look.small)
+        v.text_box("image", "Image", .Fill, .Hug, look.small)
+        cell(mut v, "state", "State", W_STATE, look.small)
+        cell(mut v, "ports", "Ports", W_PORTS, look.small)
+        cell(mut v, "cpu", "CPU", W_CPU, look.small)
+        cell(mut v, "memory", "Memory", W_MEMORY, look.small)
+        v.spacer("actions", .Fixed { pt: W_ACTIONS }, .Fixed { pt: 1.0 })
+    }
+    v.scroll("rows", ui.Box { h: .Fill, min_h: 90.0 }) { mut v =>
+        for row in rows { container_row(s, row, look, mut v) }
+    }
+}
+
+priv fn container_row(s: App, row: Container, look: Look, mut v: ui.View<Msg>) {
+    let running = row.state == "running"
+    let busy = s.busy.contains(row.id)
+    let selected = s.selected == row.id
+    let base = if selected { ui.Color.over_srgb(look.c.bg, look.c.text, 0.07) } else { look.c.bg }
+    let style = v.style(ui.Style {
+        bg: .Some(base), hover_bg: .Some(ui.Color.over_srgb(look.c.bg, look.c.text, 0.05))
+        pad: ui.Insets.xy(20.0, 8.0)
+    })
+    v.row(row.id, ui.Box { align: .Center, gap: 12.0, style }) { mut v =>
+        v.on_click(.Select { id: row.id.clone(), tab: s.tab })
+        v.describe_label("Inspect ${row.name}")
+        v.col("name", ui.Box { gap: 1.0 }) { mut v =>
+            v.text_box("title", row.name, .Fill, .Hug, look.strong)
+            v.text_box("id", display_id(row.id), .Fill, .Hug, look.mono)
+        }
+        v.text_box("image", row.image, .Fill, .Hug, look.muted)
+        v.row("state", ui.Box { w: .Fixed { pt: W_STATE }, align: .Center, gap: 7.0 }) { mut v =>
+            let tone = if running { look.good } else { look.c.subtle }
+            let dot = v.style(ui.Style { bg: .Some(tone), corners: .Circle })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+            v.text("label", if busy { "Working…" } else { state_label(row) }, look.body)
+        }
+        v.col("ports", ui.Box { w: .Fixed { pt: W_PORTS }, gap: 1.0 }) { mut v =>
+            if running {
+                for port in port_list(row.ports) {
+                    if port.open.is_empty() {
+                        v.text_box(port.label, port.label, .Fill, .Hug, look.small)
+                    } else {
+                        v.button_styled(port.label, port.label, look.link, .Browse { port: port.open.clone() })
+                        v.describe_label("Open http://localhost:${port.open}")
+                    }
+                }
+            }
+        }
+        let usage: Option<Usage> = s.usage.find { item => item.id == row.id }
+        let (cpu, memory) = match usage {
+            .Some(u) if running => (u.cpu.clone(), u.memory.split("/")[0].trim())
+            _ => ("–", "–")
+        }
+        cell(mut v, "cpu", cpu, W_CPU, look.muted)
+        cell(mut v, "memory", memory, W_MEMORY, look.muted)
+        v.row("actions", ui.Box { w: .Fixed { pt: W_ACTIONS }, justify: .End, gap: 4.0 }) { mut v =>
+            if !busy {
+                if running {
+                    act(mut v, look, STOP, "stop", "Stop", row)
+                    act(mut v, look, REFRESH, "restart", "Restart", row)
+                } else {
+                    act(mut v, look, PLAY, "start", "Start", row)
+                    let item = Item { id: row.id.clone(), label: row.name.clone() }
+                    let ask = Dialog.Remove { page: .Containers, items: [move item] }
+                    icon(mut v, look, "remove", TRASH, "Remove ${row.name}", .Ask { dialog: ask })
+                }
+            }
+            if running {
+                icon(mut v, look, "shell", TERMINAL, "Terminal in ${row.name}", .Select { id: row.id.clone(), tab: .Terminal })
+            }
+        }
+    }
+}
+
+priv fn act(mut v: ui.View<Msg>, look: Look, glyph: str, op: str, label: str, row: Container) {
+    icon(mut v, look, op, glyph, "$label ${row.name}", .Act { op: op.clone(), id: row.id.clone(), name: row.name.clone() })
+}
+
+priv fn images(s: App, look: Look, mut v: ui.View<Msg>) {
+    if !s.images_loaded {
+        if s.error.is_empty() {
+            ui.kit.empty_state(mut v, "loading", "", "Loading images…", "", "", look.kit, .None)
+        } else {
+            v.space()
+        }
+        return
+    }
+    let query = s.query.value.trim()
+    let rows = s.images.filter { image => matches("${image.repository}:${image.tag}", query) }
+    if rows.is_empty() {
+        empty(s, look, mut v, "No local images", "Running an image downloads it from its registry.", !s.images.is_empty())
+        return
+    }
+    columns(look, mut v) { mut v =>
+        v.text_box("repository", "Repository", .Fill, .Hug, look.small)
+        cell(mut v, "tag", "Tag", 150.0, look.small)
+        cell(mut v, "id", "Image ID", 120.0, look.small)
+        cell(mut v, "created", "Created", 120.0, look.small)
+        cell(mut v, "size", "Size", 80.0, look.small)
+        cell(mut v, "used", "In use", W_USED, look.small)
+        v.spacer("actions", .Fixed { pt: W_ACTIONS }, .Fixed { pt: 1.0 })
+    }
+    v.scroll("rows", ui.Box { h: .Fill, min_h: 90.0 }) { mut v =>
+        for i in 0..rows.len() {
+            let image = rows[i]
+            let item = image.item()
+            let used = std.num.parse_u64(image.containers) ?? 0
+            v.row_ix(i, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                v.text_box("repository", image.repository, .Fill, .Hug, look.strong)
+                cell(mut v, "tag", image.tag, 150.0, look.muted)
+                cell(mut v, "id", display_id(image.id), 120.0, look.mono)
+                cell(mut v, "created", image.created, 120.0, look.muted)
+                cell(mut v, "size", image.size, 80.0, look.muted)
+                in_use_cell(mut v, look, if used > 0 { count_of(used, .Containers) } else { "" })
+                v.row("actions", ui.Box { w: .Fixed { pt: W_ACTIONS }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .End, gap: 4.0 }) { mut v =>
+                    if s.busy.contains(item.id) {
+                        v.text("working", "Working…", look.muted)
+                    } else {
+                        let start = Msg.RunImage { image: item.id.clone() }
+                        ui.kit.button(mut v, "run", "Run", ui.kit.ButtonStyle { size: .Sm }, look.kit, move start)
+                        if used == 0 {
+                            let label = "Remove ${item.label}"
+                            icon(mut v, look, "remove", TRASH, label, .Ask { dialog: .Remove { page: .Images, items: [move item] } })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A dot and who uses the item, or nothing when it is free to remove.
+priv fn in_use_cell(mut v: ui.View<Msg>, look: Look, users: str) {
+    v.row("used", ui.Box { w: .Fixed { pt: W_USED }, align: .Center, gap: 7.0 }) { mut v =>
+        if !users.is_empty() {
+            let dot = v.style(ui.Style { bg: .Some(look.good), corners: .Circle })
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot })
+        }
+        v.text("label", if users.is_empty() { "–" } else { users }, look.muted)
+    }
+}
+
+priv fn volumes(s: App, look: Look, mut v: ui.View<Msg>) {
+    if !s.volumes_loaded {
+        if s.error.is_empty() {
+            ui.kit.empty_state(mut v, "loading", "", "Loading volumes…", "", "", look.kit, .None)
+        } else {
+            v.space()
+        }
+        return
+    }
+    let query = s.query.value.trim()
+    let rows = s.volumes.filter { volume => matches(volume.name, query) }
+    if rows.is_empty() {
+        empty(s, look, mut v, "No volumes yet", "Name a volume in the run form, and WSLC keeps its data between containers.", !s.volumes.is_empty())
+        return
+    }
+    columns(look, mut v) { mut v =>
+        v.text_box("name", "Name", .Fill, .Hug, look.small)
+        v.text_box("users", "Used by", .Fill, .Hug, look.small)
+        cell(mut v, "driver", "Driver", 90.0, look.small)
+        v.spacer("actions", .Fixed { pt: W_ACTIONS }, .Fixed { pt: 1.0 })
+    }
+    v.scroll("rows", ui.Box { h: .Fill, min_h: 90.0 }) { mut v =>
+        for volume in rows {
+            let users = s.volume_users(volume.name)
+            v.row(volume.name, ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+                v.text_box("name", volume.label(), .Fill, .Hug, look.strong)
+                v.text_box("users", if users.is_empty() { "–" } else { std.text.join(users, ", ") }, .Fill, .Hug, look.muted)
+                cell(mut v, "driver", volume.driver, 90.0, look.muted)
+                v.row("actions", ui.Box { w: .Fixed { pt: W_ACTIONS }, h: .Fixed { pt: 30.0 }, align: .Center, justify: .End }) { mut v =>
+                    if s.busy.contains(volume.name) {
+                        v.text("working", "Working…", look.muted)
+                    } else if users.is_empty() && s.loaded {
+                        let item = Item { id: volume.name.clone(), label: volume.label() }
+                        let label = "Remove ${item.label}"
+                        icon(mut v, look, "remove", TRASH, label, .Ask { dialog: .Remove { page: .Volumes, items: [move item] } })
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,151 @@
+namespace bloody
+
+priv fn fit(w: f32, h: f32) -> Fit {
+    Fit { w, h, metrics: ui.terminal.CellMetrics.default_mono() }
+}
+
+priv fn terminal_app() -> App needs { Engine } {
+    let s = demo_app()
+    say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Terminal })
+    move s
+}
+
+priv fn event(move kind: ui.InputKind, mods: ui.Mods) -> Msg {
+    .Pane { event: ui.InputEvent { kind, x: 20.0, y: 20.0, rect: ui.Rect { x: 0.0, y: 0.0, w: 860.0, h: 196.0 }, mods, time_ns: 1 } }
+}
+
+// The bytes the window would send to the shell, and forgets them.
+priv fn typed(mut s: App) -> str {
+    let out = ""
+    for order in std.mem.take(mut s.shell_box) {
+        if order is .Type { bytes } { out.push(std.text.from_utf8_lossy(bytes)) }
+    }
+    move out
+}
+
+priv fn output(mut s: App, text: str) needs { Engine } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    say(mut s, .Shell { event: .Output { serial: s.terms, bytes } })
+}
+
+priv fn screen(s: App) -> str {
+    let .Some(term) = s.term else { return "" }
+    let rows: Vec<str> = []
+    for i in 0..term.pane.term.rows() { rows.push(term.pane.term.row_text(i)) }
+    std.text.join(rows, "\n")
+}
+
+test "a shell opens once the terminal has a size" {
+    provide { Engine.Demo } {
+        let s = terminal_app()
+        assert s.term is .None && s.shell_box.is_empty()
+        say(mut s, .Fitted { fit: fit(860.0, 196.0) })
+        assert s.shell_box.len() == 1
+        assert s.shell_box[0] is .Open { serial: 1, size, .. } && size.cols == 100 && size.rows == 10
+        // Measuring again does not open a second one.
+        say(mut s, .Fitted { fit: fit(860.0, 196.0) })
+        assert s.shell_box.len() == 1
+    }
+}
+
+test "keys reach the shell as a terminal encodes them" {
+    provide { Engine.Demo } {
+        let s = terminal_app()
+        say(mut s, .Fitted { fit: fit(860.0, 196.0) })
+        let _ = typed(mut s)
+        say(mut s, event(.Text { text: "r" }, ui.Mods {}))
+        say(mut s, event(.Key { key: .Space, repeat: false }, ui.Mods {}))
+        say(mut s, event(.Key { key: .Enter, repeat: false }, ui.Mods {}))
+        assert typed(mut s) == "r \r"
+        say(mut s, event(.Key { key: .Up, repeat: false }, ui.Mods {}))
+        say(mut s, event(.Key { key: .Escape, repeat: false }, ui.Mods {}))
+        say(mut s, event(.Key { key: .Char { ch: 'c' }, repeat: false }, ui.Mods { cmd: true }))
+        assert typed(mut s) == "\u{1b}[A\u{1b}\u{3}"
+        // Ctrl+V asks the event loop for the clipboard, and the text arrives later.
+        say(mut s, event(.Key { key: .Char { ch: 'v' }, repeat: false }, ui.Mods { cmd: true }))
+        assert s.paste && typed(mut s) == ""
+        say(mut s, .Pasted { text: "ls /app" })
+        assert typed(mut s) == "ls /app"
+        // Several pasted lines would run at once, so the pane asks first.
+        say(mut s, .Pasted { text: "ls\nrm -rf /\n" })
+        assert typed(mut s) == ""
+    }
+}
+
+test "typing in the terminal never triggers the window's shortcuts" {
+    provide { Engine.Demo } {
+        let s = terminal_app()
+        say(mut s, .Fitted { fit: fit(860.0, 196.0) })
+        let _ = typed(mut s)
+        let w = ui.Scene.open<Msg>(1024, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let .Some(area) = w.rect_of(TERM_ID) else { assert false; return }
+        let (x, y) = (area.x + 60.0, area.y + 40.0)
+        for input in [
+            ui.Input.Down { x, y }, ui.Input.Up { x, y }, ui.Input.Commit { text: "/" },
+            ui.Input.Key { key: .Escape, mods: ui.Mods {} }, ui.Input.Commit { text: "r" },
+        ] {
+            w.input_with(mut s, input, view, { mut s, move msg, move cmds =>
+                update(mut s, move msg, mut cmds)
+                move cmds
+            })
+        }
+        assert !s.selected.is_empty() && s.tab == .Terminal
+        assert typed(mut s) == "/\u{1b}r"
+    }
+}
+
+test "output draws, and may not touch the clipboard or open links" {
+    provide { Engine.Demo } {
+        let s = terminal_app()
+        say(mut s, .Fitted { fit: fit(860.0, 196.0) })
+        let _ = typed(mut s)
+        output(mut s, "hello from the container\r\n")
+        assert screen(s).contains("hello from the container")
+        // OSC 52 asks to replace the clipboard with "pwned".
+        output(mut s, "\u{1b}]52;c;cHduZWQ=\u{7}")
+        assert s.clipboard is .None && s.link is .None
+        // A cursor position request gets its answer.
+        output(mut s, "\u{1b}[6n")
+        assert typed(mut s).ends_with("R")
+        // Output from a session that is already closed is dropped.
+        let late = std.bytes.Bytes.new()
+        late.push_str("late")
+        say(mut s, .Shell { event: .Output { serial: 99, bytes: late } })
+        assert !screen(s).contains("late")
+    }
+}
+
+test "a shell closes with its inspector and can start again" {
+    provide { Engine.Demo } {
+        let s = terminal_app()
+        say(mut s, .Fitted { fit: fit(860.0, 196.0) })
+        // Looking at the logs keeps it.
+        say(mut s, .Select { id: s.selected.clone(), tab: .Logs })
+        say(mut s, .Select { id: s.selected.clone(), tab: .Terminal })
+        assert s.shell_box.len() == 1
+        say(mut s, .Shell { event: .Ended { serial: 1 } })
+        assert s.term is .Some(term) && term.ended
+        say(mut s, .Reopen)
+        assert s.shell_box.len() == 2 && s.terms == 2
+        say(mut s, .Close)
+        assert s.shell_box[2] is .Close && (s.term is .None)
+    }
+}
+
+test "the shell runs in the chosen container with a mark to hang up by" {
+    let args = shell_arguments("ID", "7-42")
+    assert args[0] == "exec" && args.contains("BLOODY_SHELL=7-42")
+    assert args[7] == "ID" && args[8] == "/bin/sh" && args[9] == "-c"
+}
+
+test "the demo prompt echoes, edits and answers" {
+    let p = Pretend {}
+    assert p.press("lx\u{7f}s") == "lx\u{8} \u{8}s"
+    assert p.press("\r").contains("package.json")
+    assert p.press("vim\r").contains("not part of the demo")
+    let _ = p.press("exit\r")
+    assert p.over
+}

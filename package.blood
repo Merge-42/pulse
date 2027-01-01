@@ -1,0 +1,34 @@
+Package {
+    name: "bloody"
+    version: "0.4.0"
+    entry: "bloody.main"
+    windows: Windows {
+        icon: "assets/bloody.ico"
+        product: "Bloody"
+        description: "Bloody"
+    }
+    deps: [
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+    ]
+    // `ui.terminal` can also attach to remote terminals over HTTP. Bloody never does, but
+    // Blood wants every capability in the tree approved here.
+    grants: [
+        Grant { via: ["ui.terminal", "http"], source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["ui.terminal", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+    // No C of its own. `blood_ui_post_event` lets a worker thread wake the window.
+    ffi: Ffi {
+        symbols: ["blood_ui_post_event"]
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+    toolchain: "0.0.30"
+}

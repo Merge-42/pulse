@@ -1,0 +1,187 @@
+namespace bloody
+
+// What the window asks of the one open terminal. `serial` tells sessions apart.
+priv enum ShellOrder {
+    Open { serial: u64, id: str, size: vt.GridSize }
+    Type { bytes: std.bytes.Bytes }
+    Resize { size: vt.GridSize }
+    Close
+}
+
+// The window handle is known only once the window is open, so each order carries it.
+priv struct Addressed { order: ShellOrder, window: u64 }
+
+priv enum ShellEvent {
+    Output { serial: u64, bytes: std.bytes.Bytes }
+    Ended { serial: u64 }
+}
+
+// Runs terminals in one lane until the window closes `orders`.
+priv shareable service Shells {
+    fn attend(orders: std.sync.Channel<Addressed>, events: std.sync.Channel<ShellEvent>)
+}
+
+// Bash when the image has it, otherwise the shell every image with a shell has.
+priv const LOGIN: str = "command -v bash >/dev/null 2>&1 && exec bash; exec sh"
+
+// Ending wslc.exe leaves the shell running inside the container. So each shell carries a
+// mark in its environment, and closing the tab sends SIGHUP to every process with that
+// mark, as closing any terminal does.
+priv const HANG_UP: str = "for e in /proc/[0-9]*/environ; do if grep -q \"BLOODY_SHELL=$$1\" \"$$e\" 2>/dev/null; then p=$${e#/proc/}; kill -HUP \"$${p%/environ}\"; fi; done"
+
+priv fn shell_arguments(id: str, mark: str) -> Vec<str> {
+    [
+        "exec", "--interactive", "--tty", "--env", "TERM=xterm-256color", "--env", "BLOODY_SHELL=$mark",
+        id.clone(), "/bin/sh", "-c", LOGIN,
+    ]
+}
+
+priv fn tell(events: std.sync.Channel<ShellEvent>, window: u64, move event: ShellEvent) needs { Bell } {
+    let _ = events.send(move event)
+    let _ = Bell.ring(window, REPLY_READY, 0, 0, 0)
+}
+
+priv fn hang_up(move session: ui.terminal.LocalSession, id: str, mark: str)
+    needs { pty.PtySys, std.os.Libc, std.sys.Process } {
+    let cmd = std.sys.command("wslc.exe")
+    cmd.args = ["exec", id.clone(), "/bin/sh", "-c", HANG_UP, "sh", mark.clone()]
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    // A stopped container has already ended its shell.
+    let _ = (try std.sys.run_bytes(cmd, 64 * 1024)).is_ok()
+    let _ = session.kill_and_close()
+}
+
+// Serves one terminal. Returns false when the window is gone.
+priv fn serve(serial: u64, id: str, size: vt.GridSize, orders: std.sync.Channel<Addressed>,
+    events: std.sync.Channel<ShellEvent>, window: u64) -> bool
+    needs { pty.PtySys, std.os.Libc, std.sys.Process, Bell } {
+    let mark = "$serial-${std.perf.now_ns()}"
+    let opened = try ui.terminal.LocalSession.spawn("wslc.exe", shell_arguments(id, mark), "", size)
+    let session = match move opened {
+        .Ok(started) => move started
+        .Err(_) => {
+            let note = std.bytes.Bytes.new()
+            note.push_str("Cannot launch wslc.exe.\r\n")
+            tell(events, window, .Output { serial, bytes: note })
+            tell(events, window, .Ended { serial })
+            return true
+        }
+    }
+    // Windows offers no readiness signal for a pseudoconsole, so wait on the orders and look
+    // for output in between: every 4 ms while busy, slowing to 32 ms when quiet.
+    let quiet_ms: u64 = 4
+    loop {
+        let out = std.bytes.Bytes.new()
+        let ended = false
+        while out.len() < 256 * 1024 && !ended {
+            match try session.poll_read(mut out) {
+                .Ok(.Ready(_)) => {}
+                .Ok(.Pending) => break
+                .Ok(.Eof) => ended = true
+                .Err(_) => ended = true
+            }
+        }
+        if out.len() > 0 {
+            quiet_ms = 4
+            tell(events, window, .Output { serial, bytes: move out })
+        }
+        if ended {
+            let _ = session.kill_and_close()
+            tell(events, window, .Ended { serial })
+            return true
+        }
+        // A broken pipe shows up as the end of output on the next read.
+        let _ = (try session.flush_tx()).is_ok()
+        match orders.recv_timeout(quiet_ms * 1_000_000) {
+            .Ok(Addressed { order: .Type { bytes }, .. }) => {
+                quiet_ms = 4
+                let _ = (try session.send(bytes.view_of())).is_ok()
+            }
+            .Ok(Addressed { order: .Resize { size: next }, .. }) => { let _ = (try session.resize(next, .None)).is_ok() }
+            .Ok(_) => {
+                hang_up(move session, id, mark)
+                return true
+            }
+            .Err(.Timeout) => if quiet_ms < 32 { quiet_ms *= 2 }
+            .Err(.Closed) => {
+                hang_up(move session, id, mark)
+                return false
+            }
+        }
+    }
+}
+
+pub layer Shells.Live: Shells needs { pty.PtySys, std.os.Libc, std.sys.Process, Bell } {
+    fn attend(orders: std.sync.Channel<Addressed>, events: std.sync.Channel<ShellEvent>) {
+        loop {
+            let order = orders.recv() ?? return
+            if order.order is .Open { serial, id, size } {
+                if valid_id(id) && !serve(serial, id, size, orders, events, order.window) { return }
+            }
+        }
+    }
+}
+
+// A make-believe prompt. It echoes keys and answers a few commands.
+priv struct Pretend { line: str = "", over: bool = false }
+
+priv const PROMPT: str = "\u{1b}[32m/app\u{1b}[0m # "
+
+pub fn Pretend.answer(mut p: Pretend) -> str {
+    let line = p.line.trim()
+    p.line = ""
+    match line {
+        "" => ""
+        "exit" => { p.over = true; "" }
+        "ls" => "Dockerfile  package.json  \u{1b}[34mpublic\u{1b}[0m  \u{1b}[34msrc\u{1b}[0m\r\n"
+        "pwd" => "/app\r\n"
+        "whoami" => "root\r\n"
+        "clear" => "\u{1b}[2J\u{1b}[H"
+        _ => "sh: ${line.split(" ")[0]}: not part of the demo. Try ls, pwd, whoami or exit.\r\n"
+    }
+}
+
+pub fn Pretend.press(mut p: Pretend, keys: str) -> str {
+    let out = ""
+    for i in 0..keys.len() {
+        let key = keys.byte(i)
+        if key == 13 {
+            out.push("\r\n")
+            out.push(p.answer())
+            if p.over { break }
+            out.push(PROMPT)
+        } else if key == 127 || key == 8 {
+            if !p.line.is_empty() {
+                p.line = p.line[..p.line.len() - 1].clone()
+                out.push("\u{8} \u{8}")
+            }
+        } else if key >= 32 && key < 127 {
+            p.line.push(keys[i..i + 1])
+            out.push(keys[i..i + 1])
+        }
+    }
+    move out
+}
+
+pub layer Shells.Demo: Shells needs { Bell } {
+    fn attend(orders: std.sync.Channel<Addressed>, events: std.sync.Channel<ShellEvent>) {
+        let (serial, shell): (u64, Pretend) = (0, Pretend {})
+        loop {
+            let order = orders.recv() ?? return
+            let window = order.window
+            let text = match order.order {
+                .Open { serial: next, .. } => {
+                    serial = next
+                    shell = Pretend {}
+                    PROMPT
+                }
+                .Type { bytes } => shell.press(std.text.from_utf8_lossy(bytes))
+                _ => continue
+            }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(text)
+            tell(events, window, .Output { serial, bytes })
+            if shell.over { tell(events, window, .Ended { serial }) }
+        }
+    }
+}

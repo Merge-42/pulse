@@ -1,0 +1,225 @@
+namespace bloody
+
+// ui.WindowHost belongs to the window thread. This one call is safe from any thread,
+// so worker lanes use it to wake the window when a reply is ready.
+priv shareable extern service Bell {
+    fn ring(window: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+priv const REPLY_READY: u64 = 0x4002
+
+priv struct Order { job: Job, window: u64 }
+
+// Every queue between the window and its worker lanes.
+priv struct Queues {
+    reads: std.sync.Channel<Order>
+    quick: std.sync.Channel<Order>
+    slow: std.sync.Channel<Order>
+    replies: std.sync.Channel<Reply>
+    shell_orders: std.sync.Channel<Addressed>
+    shell_events: std.sync.Channel<ShellEvent>
+}
+
+// One lane runs jobs in order until the window closes its queue.
+priv fn lane(orders: std.sync.Channel<Order>, replies: std.sync.Channel<Reply>) needs { Engine, Bell } {
+    loop {
+        let order = orders.recv() ?? return
+        let window = order.window
+        let _ = replies.send(perform(order.job.clone()))
+        let _ = Bell.ring(window, REPLY_READY, 0, 0, 0)
+    }
+}
+
+priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let size = ui.Size { w: 1180.0, h: 760.0 }
+    let min = ui.Size { w: 900.0, h: 520.0 }
+    sh.window_with(ui.app.MAIN, if s.demo { "Bloody (Demo)" } else { "Bloody" }, ui.app.WindowSpec {
+        kind: .Standard { initial_size: size, min: .Some(min) }
+        theme: if s.light { .Light } else { .Dark }
+    })
+    sh.every("refresh", std.time.seconds(8), .Tick)
+    if !s.selected.is_empty() && s.tab == .Logs && s.follow {
+        sh.every("follow", std.time.seconds(3), .FollowTick)
+    }
+    // The cursor's blink, a pending resize and the like.
+    if s.tab == .Terminal && s.pane_due is .Some(due) { sh.at("pane", due, .PaneTick) }
+}
+
+// The window thread owns all state. Reads, quick changes, downloads and the terminal each
+// have a lane, so none of them holds up another.
+priv fn run_window(demo: bool) -> u8
+    needs { Engine, Shells, std.tasks.Tasks, Bell, ui.WindowHost, ui.desktop.Host } {
+    let q = Queues {
+        reads: std.sync.Channel.unbounded()
+        quick: std.sync.Channel.unbounded()
+        slow: std.sync.Channel.unbounded()
+        replies: std.sync.Channel.unbounded()
+        shell_orders: std.sync.Channel.unbounded()
+        // Bounded, so a container that floods the terminal waits for the window.
+        shell_events: std.sync.Channel.new(8)
+    }
+    let code: u8 = 0
+    scope {
+        let reader = fork { lane(q.reads, q.replies) }
+        let changer = fork { lane(q.quick, q.replies) }
+        let carrier = fork { lane(q.slow, q.replies) }
+        let terminal = fork { Shells.attend(q.shell_orders, q.shell_events) }
+        code = event_loop(demo, q)
+        q.reads.close()
+        q.quick.close()
+        q.slow.close()
+        q.shell_orders.close()
+        q.shell_events.close()
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move changer)
+        std.tasks.Task.join_ok(move carrier)
+        std.tasks.Task.join_ok(move terminal)
+    }
+    let Queues { reads, quick, slow, replies, shell_orders, shell_events } = move q
+    std.sync.Channel.release(move reads)
+    std.sync.Channel.release(move quick)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move shell_orders)
+    std.sync.Channel.release(move shell_events)
+    code
+}
+
+priv fn event_loop(demo: bool, q: Queues) -> u8 needs { ui.WindowHost, ui.desktop.Host } {
+    let app = App { demo }
+    app.refresh()
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.font(FACE_ICON, ICON_FONT)
+    // The first jobs wait for a window to wake, so don't sleep before sending them.
+    r.wake_now()
+    let window: u64 = 0
+    while r.next(mut app, shell, { _, s, mut v => view(s, mut v) }, update) {
+        if window == 0 {
+            if !r.is_open(ui.app.MAIN) { return 2 }
+            window = r.window_handle(ui.app.MAIN)
+        }
+        app.now_ns = r.now_ns()
+        while q.replies.try_recv() is .Ok(reply) {
+            let _ = r.send(mut app, ui.app.MAIN, .Arrived { reply }, update)
+        }
+        while q.shell_events.try_recv() is .Ok(event) {
+            let _ = r.send(mut app, ui.app.MAIN, .Shell { event }, update)
+        }
+        if measure_terminal(mut r, app) is .Some(fit) {
+            let _ = r.send(mut app, ui.app.MAIN, .Fitted { fit }, update)
+        }
+        hand_to_windows(mut r, mut app, window)
+        if std.mem.take(mut app.log_end) { show_log_end(mut r) }
+        for job in std.mem.take(mut app.outbox) {
+            let order = Order { job: job.clone(), window }
+            match job.lane() {
+                .Read => { let _ = q.reads.send(move order) }
+                .Quick => { let _ = q.quick.send(move order) }
+                .Slow => { let _ = q.slow.send(move order) }
+            }
+        }
+        for order in std.mem.take(mut app.shell_box) {
+            let _ = q.shell_orders.send(Addressed { order: order.clone(), window })
+        }
+        app.pane_due = match app.term {
+            .Some(term) if !term.ended => term.pane.next_tick_deadline_ns(app.now_ns)
+            _ => .None
+        }
+    }
+    if window == 0 { 2 } else { 0 }
+}
+
+// The clipboard, the browser and the file dialogs, all of which belong to the window thread.
+priv fn hand_to_windows(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, window: u64)
+    needs { ui.WindowHost, ui.desktop.Host } {
+    if std.mem.take(mut app.clipboard) is .Some(text) {
+        let _ = ui.engine.host_clipboard_write(window, text)
+    }
+    if std.mem.take(mut app.paste) {
+        if ui.engine.host_clipboard_read(window) is .Some(text) {
+            let _ = r.send(mut app, ui.app.MAIN, .Pasted { text }, update)
+        }
+    }
+    if std.mem.take(mut app.link) is .Some(url) {
+        if (try ui.desktop.open_url(url)).is_err() {
+            let _ = r.send(mut app, ui.app.MAIN, .Unopened { what: url }, update)
+        }
+    }
+    if std.mem.take(mut app.pick) is .Some(pick) {
+        match try choose(pick) {
+            .Ok(paths) => { let _ = r.send(mut app, ui.app.MAIN, .Picked { pick, paths }, update) }
+            .Err(_) => { let _ = r.send(mut app, ui.app.MAIN, .Unopened { what: "the file dialog" }, update) }
+        }
+    }
+}
+
+// Returns no paths when the user cancels.
+priv fn choose(pick: Pick) -> Vec<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let folder = ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true }
+    match pick {
+        .SaveFile { path, .. } => {
+            let name = windows_name(base_name(path))
+            let target = ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name) })?
+            match target { .Some(one) => [one.clone()], .None => [] }
+        }
+        .SaveFolder { .. } | .Mount { .. } => ui.desktop.open_files(folder)? ?? []
+        .Add { folder: true, .. } => ui.desktop.open_files(folder)? ?? []
+        .Add { .. } => ui.desktop.open_files(ui.desktop.OpenFileOptions { allows_multiple: true })? ?? []
+    }
+}
+
+// Answers when the terminal first appears, and again when its size or the display's scale changes.
+priv fn measure_terminal(mut r: ui.app.Runner<ui.app.Main, Msg>, app: App) -> Option<Fit> needs { ui.WindowHost } {
+    if app.tab != .Terminal || app.selected.is_empty() { return .None }
+    let ix = r.find_slot(ui.app.MAIN) ?? return .None
+    let .Some(slot) = r.take_slot(ix) else { return .None }
+    let rect = slot.session.scene.rect_of(TERM_ID)
+    let metrics = cell_metrics(slot.sh)
+    r.restore_slot(ix, move slot)
+    let .Some(box) = rect else { return .None }
+    if box.w < 1.0 || box.h < 1.0 { return .None }
+    if app.fit is .Some(old) && old.w == box.w && old.h == box.h && old.metrics == metrics {
+        // The size is known, so only a tab without a shell still needs it.
+        if (app.term is .Some(_)) || !app.running(app.selected) { return .None }
+    }
+    .Some(Fit { w: box.w, h: box.h, metrics })
+}
+
+priv fn cell_metrics(sh: ui.Window) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let base = ui.terminal.CellMetrics.default_mono()
+    let wide = sh.measure_text("MMMMMMMMMM", TERM_PT, ui.FACE_MONO, "")
+    let cell_w = if wide >= 20.0 { wide / 10.0 } else { base.cell_w }
+    let display = match sh.window_display() { .Some(info) if info.scale > 0.0 => info.scale, _ => 1.0 }
+    let zoom = sh.ui_scale()
+    let scale_factor = if zoom > 0.0 { display * zoom } else { display }
+    if sh.font_metrics(TERM_PT, ui.FACE_MONO) is .Some(font) && font.valid() && font.line_h() >= 8.0 {
+        return ui.terminal.CellMetrics {
+            cell_w, cell_h: font.line_h() * 1.12, ascent: font.ascent, descent: font.descent, scale_factor, ..base
+        }
+    }
+    ui.terminal.CellMetrics { cell_w, scale_factor, ..base }
+}
+
+// The next layout clamps the offset to the real end of the log.
+priv fn scroll_log_to_end(mut w: ui.Scene<Msg>, t_ns: u64) {
+    let _ = w.set_host_scroll(LOG_ID, 1_000_000.0, .Settled, t_ns)
+}
+
+priv fn show_log_end(mut r: ui.app.Runner<ui.app.Main, Msg>) {
+    let ix = r.find_slot(ui.app.MAIN) ?? return
+    let .Some(slot) = r.take_slot(ix) else { return }
+    scroll_log_to_end(mut slot.session.scene, r.now_ns())
+    r.restore_slot(ix, move slot)
+    r.invalidate(ui.app.MAIN)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Bell, pty.PtySys, ui.WindowHost, ui.desktop.Host.Live } {
+        if std.os.args().any({ arg => arg == "--demo" }) {
+            provide { Engine.Demo, Shells.Demo } { run_window(true) }
+        } else {
+            provide { Engine.Live, Shells.Live } { run_window(false) }
+        }
+    }
+}

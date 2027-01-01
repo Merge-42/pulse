@@ -1,0 +1,92 @@
+namespace bloody
+
+// Each text box in the window. The numbers pick a row in the run form.
+@derive(Copy, Eq)
+priv enum Input {
+    Query
+    Filter
+    Image
+    Name
+    Host { ix: u64 }
+    Port { ix: u64 }
+    Variable { ix: u64 }
+    Value { ix: u64 }
+    Source { ix: u64 }
+    Target { ix: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum List { Ports, Variables, Mounts }
+
+// Two boxes side by side: two ports, a name and a value, or a source and a target.
+priv struct Pair {
+    left: ui.TextField = ui.TextField {}
+    right: ui.TextField = ui.TextField {}
+}
+
+priv struct MountRow {
+    source: ui.TextField = ui.TextField {}
+    target: ui.TextField = ui.TextField {}
+    read_only: bool = false
+}
+
+priv struct Form {
+    image: ui.TextField = ui.TextField {}
+    name: ui.TextField = ui.TextField {}
+    ports: Vec<Pair> = [Pair {}]
+    variables: Vec<Pair> = []
+    mounts: Vec<MountRow> = []
+    restart: bool = false
+    error: str = ""
+}
+
+pub fn Form.add(mut f: Form, list: List) {
+    match list {
+        .Ports => f.ports.push(Pair {})
+        .Variables => f.variables.push(Pair {})
+        .Mounts => f.mounts.push(MountRow {})
+    }
+}
+
+pub fn Form.drop_row(mut f: Form, list: List, ix: u64) {
+    match list {
+        .Ports => { let _ = f.ports.try_remove(ix) }
+        .Variables => { let _ = f.variables.try_remove(ix) }
+        .Mounts => { let _ = f.mounts.try_remove(ix) }
+    }
+}
+
+// A row can disappear while its box still holds an edit, so check every index.
+pub fn Form.edit(mut f: Form, into: Input, change: ui.FieldChange) {
+    match into {
+        .Image => { let _ = f.image.apply_change(change) }
+        .Name => { let _ = f.name.apply_change(change) }
+        .Host { ix } if ix < f.ports.len() => { let _ = f.ports[ix].left.apply_change(change) }
+        .Port { ix } if ix < f.ports.len() => { let _ = f.ports[ix].right.apply_change(change) }
+        .Variable { ix } if ix < f.variables.len() => { let _ = f.variables[ix].left.apply_change(change) }
+        .Value { ix } if ix < f.variables.len() => { let _ = f.variables[ix].right.apply_change(change) }
+        .Source { ix } if ix < f.mounts.len() => { let _ = f.mounts[ix].source.apply_change(change) }
+        .Target { ix } if ix < f.mounts.len() => { let _ = f.mounts[ix].target.apply_change(change) }
+        _ => {}
+    }
+}
+
+// Rows left completely blank are ignored. A value keeps its spaces.
+pub fn Form.spec(f: Form) -> RunSpec {
+    let (ports, variables, mounts): (Vec<Publish>, Vec<Variable>, Vec<Mount>) = ([], [], [])
+    for row in f.ports {
+        let (host, container) = (row.left.value.trim(), row.right.value.trim())
+        if !host.is_empty() || !container.is_empty() { ports.push(Publish { host, container }) }
+    }
+    for row in f.variables {
+        let (name, value) = (row.left.value.trim(), row.right.value.clone())
+        if !name.is_empty() || !value.is_empty() { variables.push(Variable { name, value }) }
+    }
+    for row in f.mounts {
+        let (source, target) = (row.source.value.trim(), row.target.value.trim())
+        if !source.is_empty() || !target.is_empty() {
+            mounts.push(Mount { source, target, read_only: row.read_only })
+        }
+    }
+    RunSpec { image: f.image.value.trim(), name: f.name.value.trim(), ports, variables, mounts, restart: f.restart }
+}

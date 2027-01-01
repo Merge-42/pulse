@@ -1,0 +1,123 @@
+namespace bloody
+
+priv fn field_style(mut v: ui.View<Msg>, look: Look, key: str, f: ui.TextField) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: v.scope_id().child(key)
+        bg: .Some(look.c.bg), color: hint_color(f, look), border_w: 1.0, border: .Some(look.c.border)
+    })
+}
+
+priv fn box_field(mut v: ui.View<Msg>, look: Look, key: str, hint: str, f: ui.TextField, into: Input) {
+    let style = field_style(mut v, look, key, f)
+    v.text_field(key, hint, f, ui.FieldSpec { style }) { move change => .Typed { into, change } }
+    v.on_key(.Enter, ui.Mods {}, .Submit)
+}
+
+priv fn form_field(mut v: ui.View<Msg>, look: Look, key: str, label: str, hint: str, f: ui.TextField, into: Input) {
+    v.text("$key-label", label, look.small)
+    box_field(mut v, look, key, hint, f, into)
+}
+
+// A heading with its "Add" button, above the rows of one list.
+priv fn list_heading(mut v: ui.View<Msg>, look: Look, key: str, label: str, list: List) {
+    v.row("$key-heading", ui.Box { align: .Center }) { mut v =>
+        v.text("label", label, look.small)
+        v.space()
+        v.button_styled("add", "Add", look.link, .AddRow { list })
+        v.describe_label("Add to ${std.text.lower(label)}")
+    }
+}
+
+priv fn pair_rows(mut v: ui.View<Msg>, look: Look, key: str, rows: Vec<Pair>, list: List, hints: (str, str)) {
+    for ix in 0..rows.len() {
+        v.row("$key-$ix", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let (left, right): (Input, Input) = if list == .Ports { (.Host { ix }, .Port { ix }) } else { (.Variable { ix }, .Value { ix }) }
+            box_field(mut v, look, "left", hints.0, rows[ix].left, left)
+            box_field(mut v, look, "right", hints.1, rows[ix].right, right)
+            icon(mut v, look, "drop", CLOSE, "Remove this row", .DropRow { list, ix })
+        }
+    }
+}
+
+priv fn mount_rows(mut v: ui.View<Msg>, look: Look, rows: Vec<MountRow>) {
+    for ix in 0..rows.len() {
+        let row = rows[ix]
+        v.col("mount-$ix", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("from", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                box_field(mut v, look, "source", "C:\\project or a volume name", row.source, .Source { ix })
+                icon(mut v, look, "browse", FOLDER, "Choose a Windows folder", .Choose { pick: .Mount { ix } })
+            }
+            v.row("to", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                box_field(mut v, look, "target", "/data in the container", row.target, .Target { ix })
+                ui.kit.checkbox(mut v, "read-only", "Read-only", if row.read_only { .Checked } else { .Unchecked }, .ReadOnly { ix }, look.kit)
+                icon(mut v, look, "drop", CLOSE, "Remove this row", .DropRow { list: .Mounts, ix })
+            }
+        }
+    }
+}
+
+priv fn run_dialog(s: App, look: Look, mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "run", true, "Run a container", look.kit, .Back) { mut v =>
+        // The form scrolls once its rows outgrow the smallest window.
+        v.scroll("form", ui.Box { h: .Hug, max_h: 330.0, gap: 8.0, pad: ui.Insets { left: 4.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+            form_field(mut v, look, "image", "Image", "nginx:alpine", s.form.image, .Image)
+            form_field(mut v, look, "name", "Name (optional)", "my-web", s.form.name, .Name)
+            list_heading(mut v, look, "ports", "Ports", .Ports)
+            pair_rows(mut v, look, "port", s.form.ports, .Ports, ("localhost 8080", "container 80"))
+            list_heading(mut v, look, "mounts", "Folders and volumes", .Mounts)
+            mount_rows(mut v, look, s.form.mounts)
+            list_heading(mut v, look, "variables", "Environment variables", .Variables)
+            pair_rows(mut v, look, "variable", s.form.variables, .Variables, ("NAME", "value"))
+            ui.kit.checkbox(mut v, "restart", "Restart automatically when it stops", if s.form.restart { .Checked } else { .Unchecked }, .Restart, look.kit)
+        }
+        if !s.form.error.is_empty() {
+            let danger = v.style(ui.Style { color: .Some(look.c.accent), font: ui.Font.sized(12.5, ui.FACE_MEDIUM) })
+            v.text_box("error", s.form.error, .Fill, .Hug, danger)
+        }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look.kit, .Back)
+            ui.kit.button(mut v, "submit", "Run container", ui.kit.ButtonStyle { kind: .Primary }, look.kit, .Submit)
+        }
+    }
+}
+
+priv fn name_list(mut v: ui.View<Msg>, look: Look, names: Vec<str>) {
+    v.col("names", ui.Box { gap: 3.0 }) { mut v =>
+        for i in 0..names.len() {
+            if i == 8 {
+                v.text("more", "and ${names.len() - 8} more", look.muted)
+                break
+            }
+            v.text_box("$i", names[i], .Fill, .Hug, look.mono)
+        }
+    }
+}
+
+priv fn confirm(mut v: ui.View<Msg>, look: Look, key: str, title: str, detail: str, names: Vec<str>, verb: str, move act: Msg) {
+    ui.kit.dialog(mut v, key, true, title, look.kit, .Back) { mut v =>
+        v.text_box("detail", detail, .Fill, .Hug, look.muted)
+        if !names.is_empty() { name_list(mut v, look, names) }
+        v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look.kit, .Back)
+            ui.kit.button(mut v, "submit", verb, ui.kit.ButtonStyle { kind: .Danger }, look.kit, act.clone())
+        }
+    }
+}
+
+// The listed items are exactly what gets removed, even if more become unused meanwhile.
+priv fn remove_dialog(page: Page, items: Vec<Item>, look: Look, mut v: ui.View<Msg>) {
+    let one = items.len() == 1
+    let title = if one { "Remove ${items[0].label}?" } else { "Remove ${count_of(items.len(), page)}?" }
+    let detail = match page {
+        .Containers => "Files written inside a removed container are deleted. Images and volumes stay."
+        .Images => "WSLC downloads an image again when you next run it. Images you built yourself must be rebuilt."
+        .Volumes => "The data in a removed volume is deleted for good."
+    }
+    let names: Vec<str> = if one { [] } else { items.map { item => item.label.clone() } }
+    confirm(mut v, look, "remove", title, detail, names, "Remove", .Delete { page, items: items.clone() })
+}
+
+priv fn replace_dialog(input: Change, names: Vec<str>, look: Look, mut v: ui.View<Msg>) {
+    let detail = "The container folder already holds these names. Folders are merged, and files are overwritten."
+    confirm(mut v, look, "replace", "Replace in the container?", detail, names, "Replace", .Copying { input: input.clone() })
+}

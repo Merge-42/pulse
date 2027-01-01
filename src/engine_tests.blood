@@ -1,0 +1,100 @@
+namespace bloody
+
+priv const SAMPLE_ID: str = "47846e059f5dbbc62c675e17ebabddb6b48e91139bf07f322ad4f7d0fde82648"
+
+priv fn refused(input: Change) -> bool { (try calls(input)).is_err() }
+
+test "WSLC emits JSON lines, CRLF or nothing" {
+    let row = r#"{"ID":"id","Names":"web","Image":"nginx","State":"running","Mounts":"site","Ports":"127.0.0.1:8080->80/tcp","Platform":{"os":"linux"}}"#
+    let rows = records<Container>("$row\r\n$row\r\n")?
+    assert rows.len() == 2
+    assert rows[1].name == "web"
+    assert rows[1].volumes() == ["site"]
+    assert rows[1].health == ""
+    assert records<Container>("")?.is_empty()
+    assert (try records<Container>("{}")).is_err()
+}
+
+test "only full IDs and lifecycle operations pass through" {
+    assert calls(.Lifecycle { op: "stop", id: SAMPLE_ID })? == [["stop", SAMPLE_ID]]
+    assert refused(.Lifecycle { op: "stop", id: "--force" })
+    assert refused(.Lifecycle { op: "kill", id: SAMPLE_ID })
+    assert !valid_id("47846e059f5d")
+}
+
+test "run turns the form into separate arguments" {
+    let spec = RunSpec {
+        image: "localhost:5000/dev/web:v2", name: "web-1", restart: true
+        ports: [Publish { host: "8080", container: "80" }, Publish { host: "8443", container: "443" }]
+        variables: [Variable { name: "GREETING", value: "--hello there; rm -rf" }, Variable { name: "EMPTY", value: "" }]
+        mounts: [Mount { source: "C:\\my site", target: "/srv", read_only: true }, Mount { source: "data", target: "/var/data" }]
+    }
+    assert run_arguments(spec)? == [
+        "run", "--detach", "--name", "web-1", "--restart", "always",
+        "--publish", "127.0.0.1:8080:80", "--publish", "127.0.0.1:8443:443",
+        "--env", "GREETING=--hello there; rm -rf", "--env", "EMPTY=",
+        "--volume", "C:\\my site:/srv:ro", "--volume", "data:/var/data", "localhost:5000/dev/web:v2",
+    ]
+}
+
+test "run refuses flags, bad ports, odd names and unsafe mounts" {
+    for image in ["--privileged", "nginx && foo", "", "busybox\n"] {
+        assert (try run_arguments(RunSpec { image: image.clone() })).is_err()
+    }
+    for port in ["", "0", "65536", "+80", "80/tcp"] {
+        let ports: Vec<Publish> = [Publish { host: "80", container: port.clone() }]
+        assert (try run_arguments(RunSpec { image: "nginx", ports })).is_err()
+    }
+    for name in ["", "9LIVES", "A=B", "--env", "A B"] {
+        let variables: Vec<Variable> = [Variable { name: name.clone(), value: "x" }]
+        assert (try run_arguments(RunSpec { image: "nginx", variables })).is_err()
+    }
+    for (source, target) in [("C:\\x", "data"), ("C:\\x", "/a:rw"), ("C:\\x", "/"), ("..\\x", "/d"), ("C:\\x:y", "/d"), ("", "/d"), ("-v", "/d")] {
+        let mounts: Vec<Mount> = [Mount { source: source.clone(), target: target.clone() }]
+        assert (try run_arguments(RunSpec { image: "nginx", mounts })).is_err()
+    }
+    assert valid_port("65535") && valid_variable("spring.datasource.url")
+}
+
+test "removal takes one call per item and never forces" {
+    assert calls(.Delete { page: .Volumes, names: ["a", "b"] })? == [["volume", "remove", "a"], ["volume", "remove", "b"]]
+    assert calls(.Delete { page: .Images, names: ["nginx:alpine"] })? == [["image", "remove", "nginx:alpine"]]
+    assert refused(.Delete { page: .Volumes, names: ["a", "--force"] })
+    assert refused(.Delete { page: .Containers, names: ["web"] })
+}
+
+test "copies name both ends in full" {
+    assert calls(.Save { id: SAMPLE_ID, path: "/etc/hosts", folder: false, target: "C:\\out\\hosts" })?
+        == [["cp", "--quiet", "--follow-link", "$SAMPLE_ID:/etc/hosts", "C:\\out\\hosts"]]
+    assert calls(.Add { id: SAMPLE_ID, sources: ["C:\\a b.txt", "\\\\nas\\c"], path: "/data" })?
+        == [["cp", "--quiet", "C:\\a b.txt", "$SAMPLE_ID:/data/"], ["cp", "--quiet", "\\\\nas\\c", "$SAMPLE_ID:/data/"]]
+    assert refused(.Save { id: SAMPLE_ID, path: "etc", folder: false, target: "C:\\out" })
+    assert refused(.Save { id: SAMPLE_ID, path: "/etc", folder: false, target: "-" })
+    assert refused(.Add { id: SAMPLE_ID, sources: ["--archive"], path: "/data" })
+}
+
+test "errors keep the reason and drop the boilerplate" {
+    let raw = "Volume 'site' is in use.\r\nError code: ERROR_SHARING_VIOLATION\r\nIf this error was unexpected, please file an issue\r\n"
+    assert reason(raw) == "Volume 'site' is in use."
+    assert reason("\n") == "WSLC command failed."
+    assert reason("nginx/modules: Can't create 'C:\\x': Invalid argument\ntar.exe: Error exit").starts_with("Windows cannot create nginx/modules,")
+}
+
+test "file listings from BusyBox and GNU read the same" {
+    let raw = "total 16\n-rw-r--r--    1 root     root          4784 Oct 20 15:31 a b.txt\ncrw-rw-rw-    1 root     root        1,   7 Jan  1 06:40 full\ncrw-rw-rw- 1 root root 1, 3 Jan  1 06:40 null\nlrwxrwxrwx    1 root     root             4 Jan  1 06:40 lnk -> /etc\ndrwxr-xr-x. 2 root root 4096 Mar 24  2026 Zed\ndrwxr-xr-x 2 root root 4096 Mar 24  2026 app\n"
+    let rows = listing(raw)
+    assert rows.map({ row => row.name.clone() }) == ["app", "Zed", "a b.txt", "full", "lnk", "null"]
+    assert rows[0].kind == .Folder && rows[0].modified == "Mar 24 2026"
+    assert rows[2].size == "4.6 KB"
+    assert rows[4].kind == .Link && rows[4].target == "/etc"
+    assert rows[5].kind == .Other && rows[5].size == ""
+    assert listing("").is_empty() && listing("ls: /x: No such file").is_empty()
+}
+
+test "paths join, climb and become Windows names" {
+    assert child_path("/", "etc") == "/etc" && child_path("/etc", "") == "/etc/"
+    assert parent_path("/etc/nginx") == "/etc" && parent_path("/etc") == "/" && parent_path("/") == "/"
+    assert base_name("C:\\my files\\a.txt") == "a.txt" && base_name("/etc/hosts") == "hosts"
+    assert windows_name("a:b -> c") == "a_b -_ c"
+    assert size_label(13) == "13 B" && size_label(1536) == "1.5 KB" && size_label(5_368_709_120) == "5.0 GB"
+}

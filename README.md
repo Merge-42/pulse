@@ -1,0 +1,123 @@
+<img src="assets/icon.svg" width="46" height="46" alt="">
+
+# Bloody
+
+A small native Windows app for [WSL containers](https://learn.microsoft.com/en-us/windows/wsl/wsl-container), written entirely in [Blood](https://github.com/anomalyco/blood/tree/dev). It is one 4 MB `bloody.exe` that draws its own window with Direct3D 12 and DirectWrite and talks directly to `wslc.exe`. There is no browser, web server, Docker daemon or Linux process behind it.
+
+![Bloody in demo mode, showing the containers table and a terminal inside one of them](docs/demo.png)
+
+## 1. Start with the demo
+
+Build in WSL. The app itself runs on Windows.
+
+```sh
+mise run demo
+```
+
+On a fresh x86-64 WSL checkout, review and trust the project config, then install the tools first.
+
+```sh
+mise trust
+mise install
+curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
+sh /tmp/install-blood.sh --version 0.0.30
+mise exec -- blood pkg fetch
+mise run sdk      # asks you to accept Microsoft's SDK license, once
+mise run demo
+```
+
+The amber **Demo** badge means all data lives in memory. Try the following.
+
+1. Press **/** and search for `orders-db`. Click the row to open it, then choose **Details** to see its network, ports and volumes.
+2. Click the terminal icon on `storefront` and type `ls`. The arrows in the panel's corner make it fill the window.
+3. Choose **Files** and open `app`. Each file has a save button, and **Add files** copies the other way.
+4. Choose **Logs** and filter for `cart`. Click **Following** to pause. The copy button copies the visible lines.
+5. Choose **Run container** and add a port, a folder or an environment variable with the **Add** links.
+6. Open **Images** and **Volumes**. Anything in use has no bin. **Remove 2 unused** lists exactly what it will delete before it does.
+
+| Key | Action |
+| --- | --- |
+| **/** | Search |
+| **R** | Refresh |
+| **Enter** | Submit the run form |
+| **Esc** | Close the dialog, then the panel |
+| **Ctrl+V**, **Ctrl+C** | In the terminal: paste, and copy when text is selected |
+
+The terminal takes every key while it has the focus, including **Esc**. Close the panel with its **×**.
+
+Close the window to quit. If a command is still running, the process finishes it before exiting.
+
+## 2. Use it on Windows
+
+```sh
+mise run start      # build and open the real WSLC session
+mise run install    # copy to %LOCALAPPDATA%\Programs\Bloody and add to the Start menu
+```
+
+Installing needs no administrator rights. To uninstall, delete that folder and the **Bloody** Start menu entry. The executable isn't signed, so Windows may warn you about it. See [Troubleshooting](#troubleshooting). That PC also needs the [Visual C++ runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+
+The green **WSLC connected** badge means you are working on the real default session. An empty list is normal on first use. Containers managed by Docker Desktop are separate.
+
+To try a web server, choose **Run container** and enter `nginx:alpine`, name `bloody-web`, localhost port `8080` and container port `80`. WSLC downloads the image if needed and publishes the port on `127.0.0.1` only. Click the **8080:80** link to open it in your browser. Removing a container discards its writable layer and keeps images and volumes.
+
+- The list refreshes every eight seconds. CPU and memory are WSLC snapshots.
+- **Following** fetches the last 200 log lines every three seconds and scrolls to the end when they change. A faster log can skip lines. Use `wslc logs --follow NAME` for a continuous stream.
+- A folder mount needs a full Windows path that exists. Any other name is a WSLC volume, created on first use.
+- **Restart automatically** uses the `always` policy, the only one WSLC 3.0 offers besides `no`.
+- Environment values are visible to anyone who can run `wslc inspect`, as with Docker.
+- Use the [WSLC CLI](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers) for commands, networks, limits and registries.
+
+**Terminal** opens `bash` if the image has it, otherwise `sh`. Switching tabs keeps the shell. Closing the panel or picking another container ends it and whatever runs in it. Start a program with `nohup` to leave it running.
+
+**Files** lists a running container with its own `ls`, so an image without one can't be browsed. Saving follows Linux links. Windows can't create links, so saving a folder that contains one fails. Save its files instead.
+
+**Clean-up** never touches anything running or in use, and never forces. Deleting a volume deletes its data for good.
+
+## 3. How the code fits together
+
+Row actions, search and clickable ports come from [Docker Desktop](https://docs.docker.com/desktop/use-desktop/container/), and the separate image and container pages from [Podman Desktop](https://podman-desktop.io/docs/containers). Logs stay below the list so you can switch containers without leaving the page.
+
+| File | Responsibility |
+| --- | --- |
+| [src/engine.blood](src/engine.blood) | The `Engine` service and its live layer, which checks every argument and runs `wslc.exe`. |
+| [src/demo.blood](src/demo.blood) | The same service in memory. |
+| [src/files.blood](src/files.blood) | Reads `ls` output and handles paths. |
+| [src/shells.blood](src/shells.blood) | The `Shells` service: a live layer on a Windows pseudoconsole and a demo layer. |
+| [src/app.blood](src/app.blood), [src/form.blood](src/form.blood) | State, messages and `update`. They perform no I/O and queue jobs instead. |
+| [src/pane.blood](src/pane.blood) | Connects keys and mouse to Blood's `ui.terminal`. |
+| [src/window.blood](src/window.blood), [src/inspector.blood](src/inspector.blood), [src/dialogs.blood](src/dialogs.blood) | `view`, which turns the state into widgets. |
+| [src/main.blood](src/main.blood) | Opens the window, runs the worker lanes, and opens links and file dialogs. |
+| [package.blood](package.blood) | Dependencies, the icon and version details, and the switch that makes this a windowed app with no console. |
+
+One loop ties these together.
+
+1. A click becomes a `Msg`. `update` changes the state and may queue a `Job`.
+2. A worker lane runs the job through `Engine`. Reads, quick changes, and downloads or copies have separate lanes, so you can stop a container while a large image arrives. The terminal has its own.
+3. The reply returns as another `Msg` and `view` draws the new state.
+
+Workers wake the window with `blood_ui_post_event`, the one `ui` call that is safe from any thread, so the window sleeps between events. Blood's own [terminal app](https://github.com/anomalyco/blood/tree/dev/apps/bterm) uses the same pattern.
+
+Two safety rules are worth knowing before you change the terminal. Ending `wslc exec` leaves its shell running in the container, so `src/shells.blood` marks each shell and hangs it up on close. And a program's output may draw on the screen but never set your clipboard or open a link, so `src/pane.blood` ignores those requests unless you made them.
+
+`ui.terminal` can also attach to remote terminals, so [package.blood](package.blood) has to approve its HTTP dependencies. Bloody doesn't use them.
+
+For a first edit, change a sample row in `src/demo.blood` and run `mise run demo`. To add a command, implement it in both engine layers, add a `Msg`, then test it in `src/app_tests.blood`. Those tests press real buttons in an off-screen window and never touch WSLC.
+
+```sh
+mise run check     # blood check, blood test, blood lint (runs in WSL)
+mise run build     # optimized bloody.exe
+```
+
+## 4. What mise provides
+
+Blood compiles for Windows from WSL with `--target x86_64-pc-windows-msvc`, so nothing needs Visual Studio. [mise.toml](mise.toml) pins Clang, LLVM's linker and [xwin](https://github.com/Jake-Shadle/xwin), which downloads the Microsoft C runtime and Windows SDK after you accept [their license](https://go.microsoft.com/fwlink/?LinkId=2086102).
+
+Blood only trusts C headers that sit beside its compiler. [tools/toolchain](tools/toolchain) therefore assembles one prefix per target in `.native/`, about 650 MB in total. Git ignores that folder. Delete it to rebuild it.
+
+## Troubleshooting
+
+- **WSLC unavailable**: Run `wslc version` in a Windows terminal. See [Microsoft's setup instructions](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers).
+- **Defender quarantines `bloody.exe`**: During development, Defender flagged one build as `Trojan:Win32/Bearfoos.B!ml`. The `!ml` ending marks a guess by its machine-learning model, which new unsigned programs can trigger. If you built it yourself and trust the source, [report it to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) or sign the executable. Don't turn Defender off.
+- **The build can't replace `bloody.exe`**: Close Bloody first. Windows locks a running executable.
+- **A command takes a while**: Pulls and copies can take up to 15 minutes and other commands 45 seconds. After a timeout, refresh to check the container before retrying.
+- **A new Blood release**: Blood is pre-alpha and its Windows support is experimental. The package pins 0.0.30 and locks its dependencies, so upgrade on purpose.

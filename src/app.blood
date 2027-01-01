@@ -1,0 +1,668 @@
+namespace bloody
+
+@derive(Copy, Eq)
+priv enum Group { All, Running, Stopped }
+
+@derive(Copy, Eq)
+priv enum Tab { Logs, Terminal, Files, Details }
+
+priv struct Item { id: str, label: str }
+
+priv enum Dialog {
+    Closed
+    Run
+    Remove { page: Page, items: Vec<Item> }
+    Replace { input: Change, names: Vec<str> }
+}
+
+// Work for the background lanes. The window thread never waits for wslc.exe.
+priv enum Job {
+    Containers
+    Images
+    Volumes
+    Stats
+    Logs { id: str }
+    Files { id: str, path: str }
+    Change { input: Change, label: str }
+}
+
+priv enum Reply {
+    Containers { rows: Vec<Container> }
+    Images { rows: Vec<Image> }
+    Volumes { rows: Vec<Volume> }
+    Stats { rows: Vec<Usage> }
+    Logs { id: str, text: str }
+    Files { id: str, path: str, rows: Vec<Entry> }
+    Changed { input: Change, label: str }
+    Failed { job: Job, message: str }
+}
+
+// A Windows file dialog to open, and where its answer goes.
+priv enum Pick {
+    SaveFile { id: str, path: str }
+    SaveFolder { id: str, path: str }
+    Add { id: str, path: str, folder: bool }
+    Mount { ix: u64 }
+}
+
+priv enum Msg {
+    Show { page: Page }
+    Filter { group: Group }
+    Typed { into: Input, change: ui.FieldChange }
+    Tick
+    FollowTick
+    Refresh
+    Theme
+    Search
+    Select { id: str, tab: Tab }
+    Expand
+    Follow
+    Copy
+    Back
+    Close
+    Ask { dialog: Dialog }
+    RunImage { image: str }
+    AddRow { list: List }
+    DropRow { list: List, ix: u64 }
+    ReadOnly { ix: u64 }
+    Restart
+    Submit
+    Act { op: str, id: str, name: str }
+    Delete { page: Page, items: Vec<Item> }
+    Open { path: str }
+    Choose { pick: Pick }
+    Picked { pick: Pick, paths: Vec<str> }
+    Copying { input: Change }
+    Browse { port: str }
+    Unopened { what: str }
+    Fitted { fit: Fit }
+    Pane { event: ui.InputEvent }
+    PaneTick
+    Pasted { text: str }
+    Shell { event: ShellEvent }
+    Reopen
+    Arrived { reply: Reply }
+    Fade { serial: u64 }
+}
+
+priv struct Toast {
+    text: str
+    tone: ui.kit.FeedbackTone
+    serial: u64
+}
+
+priv struct Folder {
+    path: str = "/"
+    rows: Vec<Entry> = []
+    ready: bool = false
+    error: str = ""
+}
+
+priv struct App {
+    demo: bool
+    light: bool = false
+    page: Page = .Containers
+    group: Group = .All
+    tab: Tab = .Logs
+    // The inspector covers the list, for a longer terminal or folder.
+    expanded: bool = false
+    query: ui.TextField = ui.TextField {}
+    filter: ui.TextField = ui.TextField {}
+    rows: Vec<Container> = []
+    images: Vec<Image> = []
+    volumes: Vec<Volume> = []
+    usage: Vec<Usage> = []
+    loaded: bool = false
+    images_loaded: bool = false
+    volumes_loaded: bool = false
+    error: str = ""
+    selected: str = ""
+    log: str = ""
+    log_ready: bool = false
+    follow: bool = true
+    // Asks the window to show the last log line. The event loop clears it.
+    log_end: bool = false
+    folder: Folder = Folder {}
+    term: Option<Term> = .None
+    terms: u64 = 0
+    fit: Option<Fit> = .None
+    dialog: Dialog = .Closed
+    form: Form = Form {}
+    toast: Option<Toast> = .None
+    toasts: u64 = 0
+    // Containers, images and volumes with an action in flight.
+    busy: Vec<str> = []
+    starting: u64 = 0
+    copying: u64 = 0
+    // Queued by `update`, sent to a lane by the event loop.
+    outbox: Vec<Job> = []
+    shell_box: Vec<ShellOrder> = []
+    reading: u64 = 0
+    tailing: bool = false
+    // Handed to Windows by the event loop, which then clears them.
+    clipboard: Option<str> = .None
+    paste: bool = false
+    link: Option<str> = .None
+    pick: Option<Pick> = .None
+    // Set by the event loop before each turn: the time, and when the terminal next needs a tick.
+    now_ns: u64 = 0
+    pane_due: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Lane { Read, Quick, Slow }
+
+// Downloads and copies get their own lane, so a container still stops while an image arrives.
+pub fn Job.lane(job: Job) -> Lane {
+    match job {
+        .Change { input: .Run { .. } | .Save { .. } | .Add { .. }, .. } => .Slow
+        .Change { .. } => .Quick
+        _ => .Read
+    }
+}
+
+priv fn perform(move job: Job) -> Reply needs { Engine } {
+    let result: Result<Reply, Problem> = try {
+        match job {
+            .Containers => Reply.Containers { rows: Engine.containers()? }
+            .Images => Reply.Images { rows: Engine.images()? }
+            .Volumes => Reply.Volumes { rows: Engine.volumes()? }
+            .Stats => Reply.Stats { rows: Engine.stats()? }
+            .Logs { id } => Reply.Logs { id: id.clone(), text: Engine.logs(id)? }
+            .Files { id, path } => Reply.Files { id: id.clone(), path: path.clone(), rows: Engine.files(id, path)? }
+            .Change { input, label } => {
+                Engine.change(input)?
+                Reply.Changed { input: input.clone(), label: label.clone() }
+            }
+        }
+    }
+    match move result {
+        .Ok(reply) => move reply
+        .Err(problem) => Reply.Failed { job: move job, message: problem.message.clone() }
+    }
+}
+
+pub fn App.push(mut s: App, move job: Job) {
+    if job.lane() == .Read { s.reading += 1 }
+    if job is .Logs { .. } { s.tailing = true }
+    s.outbox.push(move job)
+}
+
+pub fn App.refresh(mut s: App) {
+    match s.page {
+        .Images => s.push(.Images)
+        // Containers say which volumes are in use.
+        .Volumes => {
+            s.push(.Containers)
+            s.push(.Volumes)
+        }
+        .Containers => {
+            s.push(.Containers)
+            s.push(.Stats)
+        }
+    }
+}
+
+pub fn App.tail(mut s: App) {
+    if s.selected.is_empty() || s.tailing { return }
+    s.push(.Logs { id: s.selected.clone() })
+}
+
+pub fn App.running(s: App, id: str) -> bool {
+    s.rows.any { row => row.id == id && row.state == "running" }
+}
+
+pub fn App.list_folder(mut s: App, move path: str) {
+    s.folder.path = move path
+    s.folder.ready = false
+    s.folder.error = ""
+    if s.running(s.selected) { s.push(.Files { id: s.selected.clone(), path: s.folder.path.clone() }) }
+}
+
+// Loads what the open tab shows.
+priv fn App.load_tab(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    match s.tab {
+        .Logs => s.tail()
+        .Files => {
+            if !s.folder.ready {
+                let path = s.folder.path.clone()
+                s.list_folder(move path)
+            }
+        }
+        .Terminal => {
+            s.open_shell()
+            cmds.focus(TERM_ID)
+        }
+        .Details => {}
+    }
+}
+
+// Waits for the first `Fitted`, so the shell starts at the size it is shown.
+pub fn App.open_shell(mut s: App) {
+    if (s.term is .Some(_)) || s.tab != .Terminal || !s.running(s.selected) { return }
+    let .Some(fit) = s.fit else { return }
+    let size = fit.metrics.grid_for(fit.w, fit.h)
+    let pane = ui.terminal.PaneState.new(size.rows, size.cols, s.pane_theme())
+    pane.set_metrics(fit.metrics, TERM_PT)
+    let unused: Vec<ui.terminal.PaneAction> = []
+    pane.handle_input(.Resize { width_pt: fit.w, height_pt: fit.h }, s.now_ns, mut unused)
+    s.terms += 1
+    s.term = .Some(Term { id: s.selected.clone(), serial: s.terms, pane: move pane })
+    s.shell_box.push(.Open { serial: s.terms, id: s.selected.clone(), size })
+}
+
+priv fn App.close_shell(mut s: App) {
+    if s.term is .Some(term) && !term.ended { s.shell_box.push(.Close) }
+    s.term = .None
+}
+
+priv fn App.notify(mut s: App, mut cmds: ui.Cmds<Msg>, move text: str, tone: ui.kit.FeedbackTone) {
+    s.toasts += 1
+    s.toast = .Some(Toast { text, tone, serial: s.toasts })
+    let seconds: i64 = if tone is .Danger { 9_000 } else { 3_500 }
+    cmds.after(std.time.millis(seconds), .Fade { serial: s.toasts })
+}
+
+priv fn App.close_inspector(mut s: App) {
+    s.close_shell()
+    s.selected = ""
+    s.expanded = false
+    s.log = ""
+    s.log_ready = false
+    s.folder = Folder {}
+    s.filter.set("")
+}
+
+priv fn App.release(mut s: App, id: str) {
+    for i in 0..s.busy.len() {
+        if s.busy[i] == id {
+            let _ = s.busy.try_remove(i)
+            return
+        }
+    }
+}
+
+priv fn App.field(mut s: App, into: Input, change: ui.FieldChange) {
+    match into {
+        .Query => { let _ = s.query.apply_change(change) }
+        .Filter => { let _ = s.filter.apply_change(change) }
+        _ => s.form.edit(into, change)
+    }
+}
+
+priv fn matches(text: str, query: str) -> bool {
+    query.is_empty() || std.text.lower(text).contains(std.text.lower(query))
+}
+
+pub fn App.shows(s: App, row: Container) -> bool {
+    let running = row.state == "running"
+    let group = match s.group { .All => true, .Running => running, .Stopped => !running }
+    let query = s.query.value.trim()
+    group && (matches(row.name, query) || matches(row.image, query) || matches(row.id, query))
+}
+
+pub fn App.log_lines(s: App) -> Vec<str> {
+    let query = s.filter.value.trim()
+    s.log.lines().filter { line => matches(line, query) }
+}
+
+pub fn Container.volumes(row: Container) -> Vec<str> {
+    row.mounts.split(",").map({ part => part.trim() }).filter({ part => valid_name(part, false) })
+}
+
+pub fn App.volume_users(s: App, volume: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for row in s.rows {
+        if row.volumes().contains(volume) { names.push(row.name.clone()) }
+    }
+    move names
+}
+
+// What the page's clean-up button removes: nothing that is running or in use.
+pub fn App.unused(s: App) -> Vec<Item> {
+    match s.page {
+        .Containers => s.rows
+            .filter({ row => row.state == "exited" || row.state == "created" })
+            .map({ row => Item { id: row.id.clone(), label: row.name.clone() } })
+        .Images => s.images
+            .filter({ image => image.containers == "0" })
+            .map({ image => image.item() })
+        // Without a fresh container list every volume would look unused.
+        .Volumes => if !s.loaded { [] } else {
+            s.volumes
+                .filter({ volume => s.volume_users(volume.name).is_empty() })
+                .map({ volume => Item { id: volume.name.clone(), label: volume.label() } })
+        }
+    }
+}
+
+pub fn Image.item(image: Image) -> Item {
+    let name = image.reference()
+    Item { label: if name == image.id { "untagged ${display_id(image.id)}" } else { name.clone() }, id: name }
+}
+
+// WSLC names an anonymous volume with 64 hexadecimal digits.
+pub fn Volume.label(volume: Volume) -> str {
+    if valid_id(volume.name) { "anonymous ${display_id(volume.name)}" } else { volume.name.clone() }
+}
+
+priv fn count_of(n: u64, page: Page) -> str {
+    let noun = match page { .Containers => "container", .Images => "image", .Volumes => "volume" }
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn done_text(input: Change, label: str) -> str {
+    match input {
+        .Lifecycle { op, .. } => match op {
+            "start" => "Started $label"
+            "stop" => "Stopped $label"
+            _ => "Restarted $label"
+        }
+        .Run { .. } => "Running $label"
+        .Delete { .. } => "Removed $label"
+        .Save { .. } => "Saved $label"
+        .Add { .. } => "Copied $label into the container"
+    }
+}
+
+priv const QUERY_ID: ui.Id = ui.key("root").child("page").child("tools").child("query")
+priv const LOG_ID: ui.Id = ui.key("root").child("page").child("inspector").child("log")
+priv const TERM_ID: ui.Id = ui.key("root").child("page").child("inspector").child("term")
+priv const IMAGE_ID: ui.Id = ui.key("root").child("run").child("center").child("middle").child("panel").child("form").child("image")
+
+// A change ended, well or badly.
+priv fn App.settled(mut s: App, input: Change) {
+    match input {
+        .Lifecycle { id, .. } => s.release(id)
+        .Run { .. } => { if s.starting > 0 { s.starting -= 1 } }
+        .Delete { names, .. } => { for name in names { s.release(name) } }
+        .Save { .. } => { if s.copying > 0 { s.copying -= 1 } }
+        .Add { id, path, .. } => {
+            if s.copying > 0 { s.copying -= 1 }
+            if id == s.selected && path == s.folder.path { s.list_folder(path.clone()) }
+            return
+        }
+    }
+    if !(input is .Save { .. }) { s.refresh() }
+}
+
+priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
+    let read = match reply {
+        .Changed { .. } => false
+        .Failed { job, .. } => job.lane() == .Read
+        _ => true
+    }
+    if read && s.reading > 0 { s.reading -= 1 }
+    match move reply {
+        .Containers { rows } => {
+            let was_running = s.running(s.selected)
+            s.rows = move rows
+            s.loaded = true
+            s.error = ""
+            let gone = !s.selected.is_empty() && !s.rows.any { row => row.id == s.selected }
+            if gone {
+                s.close_inspector()
+            } else if !was_running && s.running(s.selected) && s.tab == .Files {
+                let path = s.folder.path.clone()
+                s.list_folder(move path)
+            }
+        }
+        .Images { rows } => {
+            s.images = move rows
+            s.images_loaded = true
+            s.error = ""
+        }
+        .Volumes { rows } => {
+            s.volumes = move rows
+            s.volumes_loaded = true
+            s.error = ""
+        }
+        .Stats { rows } => s.usage = move rows
+        .Logs { id, text } => {
+            s.tailing = false
+            if id != s.selected {
+                s.tail()
+                return
+            }
+            let changed = !s.log_ready || s.log != text
+            s.log = move text
+            s.log_ready = true
+            if changed && s.follow { s.log_end = true }
+        }
+        .Files { id, path, rows } => {
+            if id != s.selected || path != s.folder.path { return }
+            s.folder.rows = move rows
+            s.folder.ready = true
+            s.folder.error = ""
+        }
+        .Changed { input, label } => {
+            if input is .Run { .. } { s.form = Form {} }
+            s.notify(mut cmds, done_text(input, label), .Ok)
+            s.settled(input)
+            if input is .Lifecycle { id, .. } && id == s.selected { s.tail() }
+        }
+        .Failed { job, message } => {
+            match job {
+                // The list keeps its last good rows and explains why they are stale.
+                .Containers | .Images | .Volumes => s.error = message.clone()
+                // CPU and memory are extras. The next refresh tries again.
+                .Stats => {}
+                .Logs { id } => {
+                    s.tailing = false
+                    if id != s.selected {
+                        s.tail()
+                        return
+                    }
+                    s.log_ready = true
+                    if s.log.is_empty() { s.log = message.clone() }
+                }
+                .Files { id, path } => {
+                    if id != s.selected || path != s.folder.path { return }
+                    s.folder.rows = []
+                    s.folder.ready = true
+                    s.folder.error = message.clone()
+                }
+                .Change { input, .. } => {
+                    s.notify(mut cmds, message.clone(), .Danger)
+                    s.settled(input)
+                }
+            }
+        }
+    }
+}
+
+priv fn App.transfer(mut s: App, move input: Change) {
+    let label = match input {
+        .Save { path, .. } => base_name(path)
+        .Add { sources, .. } => if sources.len() == 1 { base_name(sources[0]) } else { "${sources.len()} items" }
+        _ => return
+    }
+    s.dialog = .Closed
+    s.copying += 1
+    s.push(.Change { input, label })
+}
+
+priv fn App.picked(mut s: App, pick: Pick, paths: Vec<str>) {
+    if paths.is_empty() { return }
+    match pick {
+        .Mount { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].source.set(paths[0]) } }
+        .SaveFile { id, path } => s.transfer(.Save { id: id.clone(), path: path.clone(), folder: false, target: paths[0].clone() })
+        .SaveFolder { id, path } => s.transfer(.Save { id: id.clone(), path: path.clone(), folder: true, target: paths[0].clone() })
+        .Add { id, path, .. } => {
+            let clashes: Vec<str> = []
+            if id == s.selected && path == s.folder.path {
+                for source in paths {
+                    let name = base_name(source)
+                    if s.folder.rows.any({ entry => entry.name == name }) { clashes.push(name) }
+                }
+            }
+            let input = Change.Add { id: id.clone(), sources: paths.clone(), path: path.clone() }
+            if clashes.is_empty() { s.transfer(move input) } else { s.dialog = .Replace { input, names: clashes } }
+        }
+    }
+}
+
+priv fn App.shell_event(mut s: App, event: ShellEvent) {
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let .Some(term) = std.mem.take(mut s.term) else { return }
+    match event {
+        // Output can still arrive from a session that was just closed.
+        .Output { serial, bytes } => {
+            if serial == term.serial { term.pane.feed(bytes.view_of(), s.now_ns, mut actions) }
+        }
+        .Ended { serial } => { if serial == term.serial { term.ended = true } }
+    }
+    s.term = .Some(move term)
+    s.obey(actions, false)
+}
+
+// Every state change goes through here. It performs no I/O, so tests call it directly.
+priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Show { page } => {
+            s.page = page
+            s.error = ""
+            s.expanded = false
+            s.refresh()
+        }
+        .Filter { group } => s.group = group
+        .Typed { into, change } => s.field(into, change)
+        .Tick => { if s.reading == 0 { s.refresh() } }
+        .FollowTick => s.tail()
+        .Refresh => {
+            s.refresh()
+            s.tail()
+            if s.tab == .Files && !s.selected.is_empty() {
+                let path = s.folder.path.clone()
+                s.list_folder(move path)
+            }
+        }
+        .Theme => {
+            s.light = !s.light
+            let kind = s.pane_theme()
+            if std.mem.take(mut s.term) is .Some(term) {
+                term.pane.set_theme(kind)
+                s.term = .Some(move term)
+            }
+        }
+        .Search => cmds.focus(QUERY_ID)
+        .Select { id, tab } => {
+            if s.selected != id {
+                s.close_inspector()
+                s.selected = move id
+                s.follow = true
+            }
+            s.tab = tab
+            s.load_tab(mut cmds)
+        }
+        .Expand => s.expanded = !s.expanded
+        .Follow => {
+            s.follow = !s.follow
+            if s.follow {
+                s.tail()
+                s.log_end = true
+            }
+        }
+        .Copy => {
+            s.clipboard = .Some(std.text.join(s.log_lines(), "\n"))
+            s.notify(mut cmds, "Copied the visible log lines", .Info)
+        }
+        .Back => {
+            if s.dialog is .Closed { s.close_inspector() } else { s.dialog = .Closed }
+        }
+        .Close => s.close_inspector()
+        .Ask { dialog } => {
+            let run = dialog is .Run
+            s.dialog = move dialog
+            s.form.error = ""
+            if run { cmds.focus(IMAGE_ID) }
+        }
+        .RunImage { image } => {
+            s.form = Form {}
+            s.form.image.set(image)
+            s.dialog = .Run
+        }
+        .AddRow { list } => s.form.add(list)
+        .DropRow { list, ix } => s.form.drop_row(list, ix)
+        .ReadOnly { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].read_only = !s.form.mounts[ix].read_only } }
+        .Restart => s.form.restart = !s.form.restart
+        .Submit => {
+            let spec = s.form.spec()
+            if (try run_arguments(spec)) is .Err(problem) {
+                s.form.error = problem.message.clone()
+                return
+            }
+            let label = if spec.name.is_empty() { spec.image.clone() } else { spec.name.clone() }
+            s.dialog = .Closed
+            s.page = .Containers
+            s.starting += 1
+            s.push(.Change { input: .Run { spec }, label })
+        }
+        .Act { op, id, name } => {
+            if s.busy.contains(id) { return }
+            s.busy.push(id.clone())
+            s.push(.Change { input: .Lifecycle { op, id }, label: name })
+        }
+        .Delete { page, items } => {
+            s.dialog = .Closed
+            let names: Vec<str> = []
+            for item in items {
+                if s.busy.contains(item.id) { continue }
+                s.busy.push(item.id.clone())
+                names.push(item.id.clone())
+            }
+            if names.is_empty() { return }
+            let label = if items.len() == 1 { items[0].label.clone() } else { count_of(names.len(), page) }
+            s.push(.Change { input: .Delete { page, names }, label })
+        }
+        .Open { path } => s.list_folder(move path)
+        .Choose { pick } => {
+            if s.demo && !(pick is .Mount { .. }) {
+                s.notify(mut cmds, "The demo has no real files to copy.", .Info)
+            } else {
+                s.pick = .Some(move pick)
+            }
+        }
+        .Picked { pick, paths } => s.picked(pick, paths)
+        .Copying { input } => s.transfer(move input)
+        .Browse { port } => {
+            if s.demo {
+                s.notify(mut cmds, "Port $port is simulated. Real containers open in your browser.", .Info)
+            } else if valid_port(port) {
+                s.link = .Some("http://localhost:$port/")
+            }
+        }
+        .Unopened { what } => s.notify(mut cmds, "Windows could not open $what", .Danger)
+        .Fitted { fit } => {
+            s.fit = .Some(fit)
+            s.pane_input(.Resize { width_pt: fit.w, height_pt: fit.h }, s.now_ns)
+            s.open_shell()
+        }
+        .Pane { event } => {
+            let .Some(term) = std.mem.take(mut s.term) else { return }
+            let input = term.translate(event)
+            s.term = .Some(move term)
+            let at = if event.time_ns > s.now_ns { event.time_ns } else { s.now_ns }
+            if input is .Some(found) { s.pane_input(found, at) }
+        }
+        .PaneTick => {
+            let .Some(term) = std.mem.take(mut s.term) else { return }
+            let actions: Vec<ui.terminal.PaneAction> = []
+            let due = s.pane_due ?? 0
+            term.pane.tick(if due > s.now_ns { due } else { s.now_ns }, mut actions)
+            s.term = .Some(move term)
+            s.obey(actions, false)
+        }
+        .Pasted { text } => s.pane_input(.Paste(text), s.now_ns)
+        .Shell { event } => s.shell_event(event)
+        .Reopen => {
+            s.close_shell()
+            s.open_shell()
+            cmds.focus(TERM_ID)
+        }
+        .Arrived { reply } => receive(mut s, move reply, mut cmds)
+        .Fade { serial } => {
+            if s.toast is .Some(t) && t.serial == serial { s.toast = .None }
+        }
+    }
+}

@@ -1,0 +1,182 @@
+namespace bloody
+
+priv const TABS: [str; 4] = ["Logs", "Terminal", "Files", "Details"]
+
+// A folder can hold thousands of files. The note under the list says when some are hidden.
+priv const MAX_ENTRIES: u64 = 500
+
+priv fn inspector(s: App, look: Look, mut v: ui.View<Msg>) {
+    let found: Option<Container> = s.rows.find { row => row.id == s.selected }
+    let .Some(row) = found else { return }
+    let panel = v.style(ui.Style { bg: .Some(look.c.surface) })
+    ui.kit.divider_h(mut v, "inspector-line", look.kit)
+    let height: ui.Sizing = if s.expanded { .Fill } else { .Fixed { pt: 280.0 } }
+    v.col("inspector", ui.Box { h: height, style: panel }) { mut v =>
+        v.row("bar", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.text("title", row.name, look.strong)
+            let tab: u64 = match s.tab { .Logs => 0, .Terminal => 1, .Files => 2, .Details => 3 }
+            let id = row.id.clone()
+            ui.kit.segments(mut v, "tabs", TABS, tab, 320.0, look.kit) { i =>
+                let to: Tab = match i { 0 => .Logs, 1 => .Terminal, 2 => .Files, _ => .Details }
+                .Select { id: id.clone(), tab: to }
+            }
+            v.space()
+            if s.tab == .Logs { log_tools(s, look, mut v) }
+            let (glyph, label) = if s.expanded { (SHRINK, "Show the list again") } else { (EXPAND, "Fill the window") }
+            icon(mut v, look, "expand", glyph, label, .Expand)
+            icon(mut v, look, "close", CLOSE, "Close inspector", .Close)
+        }
+        let running = row.state == "running"
+        match s.tab {
+            .Logs => logs(s, look, mut v)
+            .Terminal => if running { terminal(s, look, mut v) } else { stopped(row, "open a terminal", look, mut v) }
+            .Files => if running { files(s, row.id, look, mut v) } else { stopped(row, "browse its files", look, mut v) }
+            .Details => details(row, look, mut v)
+        }
+    }
+}
+
+priv fn stopped(row: Container, purpose: str, look: Look, mut v: ui.View<Msg>) {
+    let start = Msg.Act { op: "start", id: row.id.clone(), name: row.name.clone() }
+    ui.kit.empty_state(mut v, "stopped", "", "${row.name} is stopped", "Start it to $purpose.", "Start", look.kit, .Some(move start))
+}
+
+priv fn log_tools(s: App, look: Look, mut v: ui.View<Msg>) {
+    let field = v.style(ui.Style {
+        bg: .Some(look.c.bg), color: hint_color(s.filter, look), border_w: 1.0, border: .Some(look.c.border)
+        radius: 6.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+    let spec = ui.FieldSpec { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 30.0 }, style: field }
+    v.text_field("filter", "Filter logs", s.filter, spec) { move change => .Typed { into: .Filter, change } }
+    let kind: ui.kit.ButtonKind = if s.follow { .Secondary } else { .Ghost }
+    let label = if s.follow { "Following" } else { "Paused" }
+    ui.kit.button(mut v, "follow", label, ui.kit.ButtonStyle { kind, size: .Sm }, look.kit, .Follow)
+    icon(mut v, look, "copy", COPY, "Copy visible log lines", .Copy)
+}
+
+priv fn logs(s: App, look: Look, mut v: ui.View<Msg>) {
+    let lines = s.log_lines()
+    let note = if !s.log_ready {
+        "Loading logs…"
+    } else if s.log.trim().is_empty() {
+        "This container has not written any logs."
+    } else if lines.is_empty() {
+        "No lines match the filter."
+    } else {
+        ""
+    }
+    v.scroll("log", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 12.0 }, gap: 2.0 }) { mut v =>
+        if !note.is_empty() { v.text("note", note, look.muted) }
+        for i in 0..lines.len() {
+            let line = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(look.c.text) })
+            v.text_box("$i", lines[i], .Fill, .Hug, line)
+        }
+    }
+}
+
+// The event loop measures "term" and replies with `Fitted`, which starts the shell.
+priv fn terminal(s: App, look: Look, mut v: ui.View<Msg>) {
+    v.stack("term", ui.Box { h: .Fill }) { mut v =>
+        if s.term is .Some(term) {
+            ui.terminal.view_pane(term.pane, mut v)
+        } else {
+            v.text("note", "Opening a shell…", look.muted)
+        }
+    }
+    v.on_input { move event =>
+        let hover = event.kind is .Move && !(s.term is .Some(term) && wants_move(term.pane))
+        if hover || event.kind is .Leave { .Pass } else { .Send(.Pane { event }) }
+    }
+    if s.term is .Some(term) && term.ended {
+        v.row("ended", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
+            v.text("note", "The shell ended.", look.muted)
+            ui.kit.button(mut v, "again", "New shell", ui.kit.ButtonStyle { size: .Sm }, look.kit, .Reopen)
+        }
+    }
+}
+
+priv fn files(s: App, id: str, look: Look, mut v: ui.View<Msg>) {
+    let path = s.folder.path
+    v.row("place", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, right: 20.0, bottom: 6.0 } }) { mut v =>
+        icon(mut v, look, "up", UP, "Parent folder", .Open { path: parent_path(path) })
+        v.text_box("path", path, .Fill, .Hug, look.mono)
+        let files = Msg.Choose { pick: .Add { id: id.clone(), path: path.clone(), folder: false } }
+        let folder = Msg.Choose { pick: .Add { id: id.clone(), path: path.clone(), folder: true } }
+        ui.kit.button(mut v, "add-files", "Add files", ui.kit.ButtonStyle { size: .Sm }, look.kit, move files)
+        ui.kit.button(mut v, "add-folder", "Add folder", ui.kit.ButtonStyle { size: .Sm }, look.kit, move folder)
+    }
+    let all = s.folder.rows
+    let note = if !s.folder.ready {
+        "Loading files…"
+    } else if !s.folder.error.is_empty() {
+        s.folder.error.clone()
+    } else if all.is_empty() {
+        "This folder is empty."
+    } else {
+        ""
+    }
+    v.scroll("entries", ui.Box { h: .Fill, pad: ui.Insets { left: 14.0, right: 14.0, bottom: 12.0 } }) { mut v =>
+        if !note.is_empty() {
+            v.text_box("note", note, .Fill, .Hug, look.muted)
+            return
+        }
+        let shown = if all.len() > MAX_ENTRIES { MAX_ENTRIES } else { all.len() }
+        for i in 0..shown { file_row(all[i], id, path, i, look, mut v) }
+        if shown < all.len() {
+            v.text("more", "${all.len() - shown} more files are not shown. Use the terminal to reach them.", look.muted)
+        }
+    }
+}
+
+priv fn file_row(entry: Entry, id: str, folder: str, i: u64, look: Look, mut v: ui.View<Msg>) {
+    let path = child_path(folder, entry.name)
+    let opens = entry.kind == .Folder || entry.kind == .Link
+    let style = v.style(ui.Style {
+        bg: .Some(look.c.surface), hover_bg: .Some(ui.Color.over_srgb(look.c.surface, look.c.text, 0.05))
+        pad: ui.Insets.xy(6.0, 2.0), radius: 6.0
+    })
+    v.row_ix(i, ui.Box { align: .Center, gap: 10.0, style }) { mut v =>
+        if opens {
+            v.on_click(.Open { path: path.clone() })
+            v.describe_label("Open ${entry.name}")
+        }
+        let glyph = match entry.kind { .Folder => FOLDER, .Link => LINK, _ => DOCUMENT }
+        let tint = if entry.kind == .Folder { look.c.text } else { look.c.muted }
+        v.text_box("icon", glyph, .Fixed { pt: 20.0 }, .Hug, v.style(ui.Style {
+            font: ui.Font.sized(13.0, FACE_ICON), color: .Some(tint)
+        }))
+        let name = if entry.target.is_empty() { entry.name.clone() } else { "${entry.name} → ${entry.target}" }
+        v.text_box("name", name, .Fill, .Hug, look.body)
+        cell(mut v, "modified", entry.modified, 110.0, look.small)
+        cell(mut v, "size", entry.size, 70.0, look.small)
+        v.row("actions", ui.Box { w: .Fixed { pt: 30.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+            let pick: Option<Pick> = match entry.kind {
+                .Folder => .Some(.SaveFolder { id: id.clone(), path })
+                .File | .Link => .Some(.SaveFile { id: id.clone(), path })
+                .Other => .None
+            }
+            if move pick is .Some(chosen) {
+                icon(mut v, look, "save", SAVE, "Save ${entry.name} to Windows", .Choose { pick: move chosen })
+            }
+        }
+    }
+}
+
+priv fn details(row: Container, look: Look, mut v: ui.View<Msg>) {
+    let health = if row.health.is_empty() { "" } else { " · ${row.health}" }
+    let ports = if row.state != "running" || row.ports.is_empty() { "–" } else { row.ports.clone() }
+    let volumes = row.volumes()
+    let facts = [
+        ("Image", row.image.clone()), ("Status", "${row.status}$health"), ("Created", row.created.clone()),
+        ("Network", row.networks.clone()), ("Ports", move ports),
+        ("Volumes", if volumes.is_empty() { "–" } else { std.text.join(volumes, ", ") }), ("Container ID", row.id.clone()),
+    ]
+    v.scroll("facts", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 12.0 }, gap: 8.0 }) { mut v =>
+        for i in 0..facts.len() {
+            v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
+                cell(mut v, "label", facts[i].0, 110.0, look.muted)
+                v.text_box("value", facts[i].1, .Fill, .Hug, look.body)
+            }
+        }
+    }
+}
