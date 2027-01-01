@@ -1,0 +1,32 @@
+namespace bloody
+
+test "an image says what it starts and which ports it exposes" {
+    let raw = r#"[{"Architecture":"amd64","Config":{"Cmd":["nginx","-g","daemon off;"],"Entrypoint":["/docker-entrypoint.sh"],"Env":["A=b"],"ExposedPorts":{"8443/tcp":{},"80/tcp":{},"53/udp":{},"9/sctp":{}},"Volumes":null},"Id":"sha256:55"}]"#
+    let found = image_defaults(raw)?
+    assert found.entrypoint == ["/docker-entrypoint.sh"] && found.command == ["nginx", "-g", "daemon off;"]
+    assert found.ports == ["53/udp", "80", "8443"]
+    let bare = image_defaults(r#"[{"Config":{"Cmd":["sh"],"Entrypoint":null,"ExposedPorts":null}}]"#)?
+    assert bare.entrypoint.is_empty() && bare.command == ["sh"] && bare.ports.is_empty()
+    assert (try image_defaults("[]")).is_err() && (try image_defaults("oops")).is_err()
+}
+
+test "a container says what it was created with" {
+    let raw = r#"[{"Config":{"Cmd":["300"],"Entrypoint":["sleep"]},"Image":"sha256:55","Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}],"53/udp":null}}]"#
+    let (setup, image) = container_setup("abc", raw)?
+    assert setup.id == "abc" && setup.entrypoint == ["sleep"] && setup.command == ["300"]
+    assert setup.ports == ["53/udp", "80"] && image == "sha256:55"
+}
+
+test "shown commands can be typed back in" {
+    assert quoted(["nginx", "-g", "daemon off;"]) == "nginx -g 'daemon off;'"
+    let odd: Vec<str> = ["", "it's", "a\"b", "C:\\x", "$$HOME && ls", "--flag=1", "é ü", "*"]
+    assert words(quoted(odd))? == odd
+}
+
+test "low ports move up, and a port in use moves along" {
+    assert host_port("80", []) == "8080" && host_port("443", []) == "8443"
+    assert host_port("5432", []) == "5432" && host_port("53/udp", []) == "8053"
+    assert host_port("80", ["8080", "8081"]) == "8082"
+    assert plain_port("80/tcp") == "80" && plain_port(" 53/udp ") == "53/udp"
+    assert plain_port("80/sctp") == "" && plain_port("0") == "" && plain_port("80/tcp/x") == ""
+}

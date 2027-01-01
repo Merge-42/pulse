@@ -30,10 +30,11 @@ The amber **Demo** badge means all data lives in memory. Try the following.
 
 1. Press **/** and search for `orders-db`. Click the row to open it, then choose **Details** to see its network, ports and volumes.
 2. Click the terminal icon on `storefront` and type `ls`. The arrows in the panel's corner make it fill the window.
-3. Choose **Files** and open `app`. Each file has a save button, and **Add files** copies the other way.
-4. Choose **Logs** and filter for `cart`. Click **Following** to pause. The copy button copies the visible lines.
-5. Choose **Run container**, then **Choose** beside the image box. Pick an image from **This PC**, or search **Docker Hub** for `nginx` and pick a version. Add a port, a folder or an environment variable with the **Add** links.
-6. Open **Images** and **Volumes**. Anything in use has no bin. **Remove 2 unused** lists exactly what it will delete before it does.
+3. Choose **Stats** and watch the graphs fill. Point at one to read all four at that moment.
+4. Choose **Files** and open `app`. Each file has a save button, and **Add files** copies the other way.
+5. Choose **Logs** and filter for `cart`. Click **Following** to pause. The copy button copies the visible lines.
+6. Choose **Run container**, then **Choose** beside the image box. Pick an image from **This PC**, or search **Docker Hub** for `nginx` and pick a version. The form fills in the ports the image exposes and shows what it starts. Add a folder or an environment variable with the **Add** links.
+7. Open **Images** and **Volumes**. Anything in use has no bin. **Remove 2 unused** lists exactly what it will delete before it does.
 
 | Key | Action |
 | --- | --- |
@@ -58,16 +59,44 @@ Installing needs no administrator rights. To uninstall, delete that folder and t
 
 The green **WSLC connected** badge means you are working on the real default session. An empty list is normal on first use. Containers managed by Docker Desktop are separate.
 
-To try a web server, choose **Run container** and enter `nginx:alpine`, name `bloody-web`, localhost port `8080` and container port `80`. WSLC downloads the image if needed and publishes the port on `127.0.0.1` only. Click the **8080:80** link to open it in your browser. Removing a container discards its writable layer and keeps images and volumes.
+To try a web server, choose **Run container**, enter `nginx:alpine` and the name `bloody-web`, and run it. The image exposes port 80, so the form publishes it as `8080` on `127.0.0.1` only. WSLC downloads the image if needed. Click the **8080:80** link to open it in your browser. Removing a container discards its writable layer and keeps images and volumes.
 
-- The list refreshes every eight seconds. CPU and memory are WSLC snapshots.
+- The list refreshes every eight seconds.
 - **Following** fetches the last 200 log lines every three seconds and scrolls to the end when they change. A faster log can skip lines. Use `wslc logs --follow NAME` for a continuous stream.
 - A folder mount needs a full Windows path that exists. Any other name is a WSLC volume, created on first use.
 - **Restart automatically** uses the `always` policy, the only one WSLC 3.0 offers besides `no`.
 - Environment values are visible to anyone who can run `wslc inspect`, as with Docker.
-- Use the [WSLC CLI](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers) for commands, networks, limits and registries.
+- Use the [WSLC CLI](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers) for networks, limits and registries.
 
-**Choose** in the run form finds an image. **This PC** lists the images you already have. **Docker Hub** and **Quay** search those registries and then list up to 50 versions, and picking one fills the image box. Official Docker Hub images come first and carry a badge; anyone can publish the rest, so check the publisher. Only what you type under **Docker Hub** or **Quay** is sent to that registry. Other registries, such as `ghcr.io`, have no public search, so type the full reference in the image box. Searches cover public images only.
+**Choose** in the run form finds an image. **This PC** lists the images you already have. **Docker Hub** and **Quay** search those registries and then list up to 50 versions, and picking one fills the image box. Official Docker Hub images come first and carry a badge; anyone can publish the rest, so check the publisher. Other registries, such as `ghcr.io`, have no public search, so type the full reference in the image box. Searches cover public images only.
+
+![The run form for nginx: port 80 comes from the image, and the entrypoint and command are its defaults](docs/run.png)
+
+**Ports** starts with every port the image exposes, marked **From image**. Ports you add are marked **Added**.
+
+- Ports below 1024 move up by 8000, so 80 becomes 8080 on this PC. A port that a running container already holds moves to the next free number. If another Windows program has it, WSLC says so and the form keeps your input.
+- Remove a row to keep that port closed. The form then lists it as exposed but not published.
+- Write a UDP port as `53/udp`.
+- An image that exposes more than 20 ports gets the first 20, and the form lists the rest.
+
+**Entrypoint** and **Command** show the image's own in grey, marked **Image default**. Leave them empty to keep those. Type in a box to replace that part, which marks it **Overridden**; **Use image default** goes back. **Will run** shows the result. A container's **Details** tab makes the same comparison after it was created.
+
+- Both split into words as in a Linux shell, so quote anything with spaces. Nothing is expanded, so start a shell when you need `$HOME`, `&&` or `*`: entrypoint `sh -c`, command `"echo $HOME && ls"`.
+- Setting an entrypoint also drops the image's own command, as with Docker. An entrypoint of `""` clears the image's.
+- A container whose command finishes straight away appears under **Stopped**, with its output in **Logs**.
+
+For an image that isn't on this PC, Bloody reads these facts from its registry without downloading it: Docker Hub, Quay, `ghcr.io` or `mcr.microsoft.com`. Other registries and private images work too, but the form can't show their ports until the image is on this PC. Each check of a new Docker Hub image counts toward Docker's hourly limit for anonymous downloads.
+
+Bloody sends a registry only two things: what you type in its search, and the name in the image box when that image isn't on this PC. The second happens when you pause typing.
+
+**Stats** graphs CPU, memory, network and disk over the last five minutes.
+
+![Four graphs for one demo container: CPU, memory, network and disk](docs/stats.png)
+
+- WSLC only reports the present, so Bloody keeps the history itself, in memory. It starts when Bloody opens and ends when you close it.
+- It measures every eight seconds, or about every three while the graphs are open. A gap in a line means the container wasn't running.
+- 100% CPU is one core, so a busy container can go higher.
+- Network and disk speeds come from WSLC's running totals, which it rounds to about three digits. After a few gigabytes, slow traffic shows up in steps.
 
 **Terminal** opens `bash` if the image has it, otherwise `sh`. Switching tabs keeps the shell. Closing the panel or picking another container ends it and whatever runs in it. Start a program with `nohup` to leave it running.
 
@@ -84,18 +113,20 @@ Row actions, search and clickable ports come from [Docker Desktop](https://docs.
 | [src/engine.blood](src/engine.blood) | The `Engine` service and its live layer, which checks every argument and runs `wslc.exe`. |
 | [src/demo.blood](src/demo.blood) | The same service in memory. |
 | [src/files.blood](src/files.blood) | Reads `ls` output and handles paths. |
-| [src/registry.blood](src/registry.blood) | Searches Docker Hub and Quay, and checks every name they return. |
+| [src/defaults.blood](src/defaults.blood) | What an image starts and exposes, and how a container differs from it. |
+| [src/registry.blood](src/registry.blood) | Searches Docker Hub and Quay, reads an image's defaults from its registry, and checks every name they return. |
+| [src/usage.blood](src/usage.blood) | Keeps recent usage, turns totals into speeds and picks each graph's scale. |
 | [src/shells.blood](src/shells.blood) | The `Shells` service: a live layer on a Windows pseudoconsole and a demo layer. |
 | [src/app.blood](src/app.blood), [src/form.blood](src/form.blood), [src/finder.blood](src/finder.blood) | State, messages and `update`. They perform no I/O and queue jobs instead. |
 | [src/pane.blood](src/pane.blood) | Connects keys and mouse to Blood's `ui.terminal`. |
-| [src/window.blood](src/window.blood), [src/inspector.blood](src/inspector.blood), [src/dialogs.blood](src/dialogs.blood) | `view`, which turns the state into widgets. |
+| [src/window.blood](src/window.blood), [src/inspector.blood](src/inspector.blood), [src/graphs.blood](src/graphs.blood), [src/dialogs.blood](src/dialogs.blood) | `view`, which turns the state into widgets. |
 | [src/main.blood](src/main.blood) | Opens the window, runs the worker lanes, and opens links and file dialogs. |
 | [package.blood](package.blood) | Dependencies, the icon and version details, and the switch that makes this a windowed app with no console. |
 
 One loop ties these together.
 
 1. A click becomes a `Msg`. `update` changes the state and may queue a `Job`.
-2. A worker lane runs the job through `Engine`. Reads, quick changes, registry searches, and downloads or copies have separate lanes, so you can stop a container while a large image arrives. The terminal has its own.
+2. A worker lane runs the job through `Engine`. Reads, quick changes, usage, registry searches, and downloads or copies have separate lanes, so you can stop a container while a large image arrives. The terminal has its own.
 3. The reply returns as another `Msg` and `view` draws the new state.
 
 Workers wake the window with `blood_ui_post_event`, the one `ui` call that is safe from any thread, so the window sleeps between events. Blood's own [terminal app](https://github.com/anomalyco/blood/tree/dev/apps/bterm) uses the same pattern.
@@ -124,6 +155,6 @@ Blood only trusts C headers that sit beside its compiler. [tools/toolchain](tool
 - **WSLC unavailable**: Run `wslc version` in a Windows terminal. See [Microsoft's setup instructions](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers).
 - **Defender quarantines `bloody.exe`**: During development, Defender blocked some builds, including one of 0.5.0, as `Trojan:Win32/Bearfoos.B!ml`. The `!ml` ending marks a guess by its machine-learning model, which new unsigned programs can trigger. If you built it yourself and trust the source, [report it to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) or sign the executable. Don't turn Defender off.
 - **The build can't replace `bloody.exe`**: Close Bloody first. Windows locks a running executable.
-- **Image search fails**: Searches need `curl.exe` and direct HTTPS access to `hub.docker.com` or `quay.io`. Behind a proxy, set `HTTPS_PROXY`. You can always type the image name instead.
+- **Image search fails, or the form can't tell which ports an image exposes**: Both need `curl.exe` and direct HTTPS access to the registry. Behind a proxy, set `HTTPS_PROXY`. You can always type the image name and ports instead.
 - **A command takes a while**: Pulls and copies can take up to 15 minutes and other commands 45 seconds. After a timeout, refresh to check the container before retrying.
 - **A new Blood release**: Blood is pre-alpha and its Windows support is experimental. The package pins 0.0.30 and locks its dependencies, so upgrade on purpose.

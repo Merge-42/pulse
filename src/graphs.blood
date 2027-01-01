@@ -1,0 +1,141 @@
+namespace bloody
+
+// Blue and orange stay apart for every common kind of colour blindness, on both themes.
+priv fn line_colors(light: bool) -> [ui.Color; 2] {
+    if light {
+        [ui.Color.from_rgb(0x257de0, 1.0), ui.Color.from_rgb(0xf47230, 1.0)]
+    } else {
+        [ui.Color.from_rgb(0x338ced, 1.0), ui.Color.from_rgb(0xe76624, 1.0)]
+    }
+}
+
+priv struct Line { measure: Measure, label: str }
+
+priv struct Graph { title: str, lines: Vec<Line> }
+
+// Lets the labels beside the scale sit level with its top and bottom lines.
+priv const PLOT_PAD: f32 = 7.0
+priv const SCALE_W: f32 = 46.0
+priv const GRAPH_GAP: f32 = 24.0
+
+// Where a time and a value land on a graph.
+@derive(Copy)
+priv struct Plot { start: u64, most: f64, area: ui.Size }
+
+priv fn Plot.at(p: Plot, at_ns: u64, value: f64) -> ui.canvas.Pt {
+    let bottom = p.area.h - PLOT_PAD
+    ui.canvas.Pt {
+        x: ((at_ns.to_f64() - p.start.to_f64()) / SPAN_NS.to_f64()).to_f32() * p.area.w
+        y: bottom - (value / p.most).to_f32() * (bottom - PLOT_PAD)
+    }
+}
+
+priv fn usage(s: App, id: str, look: Look, mut v: ui.View<Msg>) {
+    let track: Track = s.tracks.find({ one => one.id == id }) ?? Track { id: id.clone() }
+    let limit: Option<f64> = if track.readings.is_empty() { .None } else { track.readings[track.readings.len() - 1].limit }
+    let graphs = [
+        Graph { title: "CPU", lines: [Line { measure: .Cpu, label: "100% is one core" }] }
+        Graph { title: "Memory", lines: [Line { measure: .Memory, label: match limit { .Some(most) => "of ${size_label(most.to_u64())}", .None => "in use" } }] }
+        Graph { title: "Network", lines: [Line { measure: .Received, label: "received" }, Line { measure: .Sent, label: "sent" }] }
+        Graph { title: "Disk", lines: [Line { measure: .Read, label: "read" }, Line { measure: .Written, label: "written" }] }
+    ]
+    // One row under the list, or two rows when the panel fills the window.
+    let across: u64 = if s.expanded { 2 } else { 4 }
+    let w = (v.width() - 40.0 - GRAPH_GAP * (across - 1).to_f32()) / across.to_f32()
+    let tall = (v.height() - 372.0) / 2.0
+    let h: f32 = if s.expanded && tall > 60.0 { tall } else if s.expanded { 60.0 } else { 122.0 }
+    v.scroll("usage", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 10.0 } }) { mut v =>
+        for line in 0..(4 / across) {
+            v.row_ix(line, ui.Box { gap: GRAPH_GAP }) { mut v =>
+                for i in (line * across)..((line + 1) * across) {
+                    graph(s, track, graphs[i], ui.Size { w, h }, look, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn graph(s: App, track: Track, g: Graph, size: ui.Size, look: Look, mut v: ui.View<Msg>) {
+    let start = if s.now_ns > SPAN_NS { s.now_ns - SPAN_NS } else { 0 }
+    // Without a pointer on a graph, the figures are the newest reading.
+    let held: Option<u64> = match s.point {
+        .Some(x) => track.nearest(start + (SPAN_NS.to_f64() * x.to_f64()).to_u64())
+        .None => .None
+    }
+    let shown_ns: u64 = match held {
+        .Some(at_ns) => at_ns
+        .None => if track.readings.is_empty() { 0 } else { track.readings[track.readings.len() - 1].at_ns }
+    }
+    let colors = line_colors(s.light)
+    let lines = g.lines.map { line => track.points(line.measure) }
+    let top = 0.0
+    for points in lines {
+        for p in points { if p.value > top { top = p.value } }
+    }
+    let measure = g.lines[0].measure
+    let most = ceiling(top, measure)
+    v.col(g.title, ui.Box { w: .Fixed { pt: size.w }, gap: 4.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("title", g.title, look.strong)
+            v.space()
+            if held is .Some(at_ns) { v.text("age", age_label(if s.now_ns > at_ns { s.now_ns - at_ns } else { 0 }), look.small) }
+        }
+        v.row("figures", ui.Box { gap: 8.0 }) { mut v =>
+            for i in 0..g.lines.len() {
+                let line = g.lines[i]
+                let at: Option<Point> = lines[i].find { p => p.at_ns == shown_ns }
+                v.col(line.label, ui.Box {}) { mut v =>
+                    v.row("figure", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        if g.lines.len() > 1 {
+                            let key = v.style(ui.Style { bg: .Some(colors[i]), radius: 1.0 })
+                            v.rect("key", ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 3.0 }, style: key })
+                        }
+                        v.text("amount", match at { .Some(p) => amount_label(p.value, line.measure), .None => "–" }, look.body)
+                    }
+                    v.text_box("label", line.label, .Fill, .Hug, look.small)
+                }
+            }
+        }
+        v.row("plot", ui.Box { gap: 6.0 }) { mut v =>
+            let tick = v.style(ui.Style { font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right), color: .Some(look.c.muted) })
+            v.col("scale", ui.Box { w: .Fixed { pt: SCALE_W }, h: .Fixed { pt: size.h }, justify: .SpaceBetween }) { mut v =>
+                v.text_box("most", scale_label(most, measure), .Fill, .Fixed { pt: PLOT_PAD * 2.0 }, tick)
+                v.text_box("half", scale_label(most / 2.0, measure), .Fill, .Fixed { pt: PLOT_PAD * 2.0 }, tick)
+                v.text_box("none", "0", .Fill, .Fixed { pt: PLOT_PAD * 2.0 }, tick)
+            }
+            let area = ui.Size { w: size.w - SCALE_W - 6.0, h: size.h }
+            v.stack("area", ui.Box { w: .Fixed { pt: area.w }, h: .Fixed { pt: area.h } }) { mut v =>
+                v.canvas_static("lines", area) { mut c =>
+                    let plot = Plot { start, most, area }
+                    let grid = ui.canvas.StrokeStyle.plain(look.c.border)
+                    for level in [0.0f64, 0.5, 1.0] {
+                        let y = plot.at(start, most * level).y
+                        c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(area.w, y), grid)
+                    }
+                    c.set_clip(ui.Rect.new(0.0, 0.0, area.w, area.h))
+                    if held is .Some(at_ns) {
+                        c.line(plot.at(at_ns, 0.0), plot.at(at_ns, most), ui.canvas.StrokeStyle.plain(look.c.subtle))
+                    }
+                    for i in 0..lines.len() {
+                        let style = ui.canvas.StrokeStyle { width: 2.0, ink: colors[i], caps: ui.CAP_ROUND }
+                        for j in 1..lines[i].len() {
+                            let (a, b) = (lines[i][j - 1], lines[i][j])
+                            if b.joined { c.line(plot.at(a.at_ns, a.value), plot.at(b.at_ns, b.value), style) }
+                        }
+                    }
+                }
+            }
+            v.describe_label("${g.title} over the last five minutes")
+            v.on_input_masked(ui.InputMask.of(.Move).with(.Leave)) { move event =>
+                if event.kind is .Leave { return .Send(.Point { at: .None }) }
+                if event.rect.w <= 0.0 { return .Pass }
+                .Send(.Point { at: .Some(ui.clamp01(event.x / event.rect.w)) })
+            }
+        }
+        v.row("span", ui.Box { pad: ui.Insets { left: SCALE_W + 6.0 } }) { mut v =>
+            v.text("from", "5 min ago", look.small)
+            v.space()
+            v.text("to", "now", look.small)
+        }
+    }
+}

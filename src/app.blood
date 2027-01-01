@@ -4,7 +4,7 @@ namespace bloody
 priv enum Group { All, Running, Stopped }
 
 @derive(Copy, Eq)
-priv enum Tab { Logs, Terminal, Files, Details }
+priv enum Tab { Logs, Stats, Terminal, Files, Details }
 
 priv struct Item { id: str, label: str }
 
@@ -25,6 +25,8 @@ priv enum Job {
     Logs { id: str }
     Files { id: str, path: str }
     Look { input: Lookup }
+    Inspect { image: str }
+    Setup { id: str }
     Change { input: Change, label: str }
 }
 
@@ -36,6 +38,8 @@ priv enum Reply {
     Logs { id: str, text: str }
     Files { id: str, path: str, rows: Vec<Entry> }
     Found { input: Lookup, rows: Vec<Found> }
+    Inspected { image: str, defaults: Defaults }
+    Setup { setup: Setup }
     Changed { input: Change, label: str }
     Failed { job: Job, message: str }
 }
@@ -54,6 +58,8 @@ priv enum Msg {
     Typed { into: Input, change: ui.FieldChange }
     Tick
     FollowTick
+    Sample
+    Point { at: Option<f32> }
     Refresh
     Theme
     Search
@@ -67,6 +73,10 @@ priv enum Msg {
     RunImage { image: str }
     AddRow { list: List }
     DropRow { list: List, ix: u64 }
+    Expose
+    // Goes back to what the image says.
+    Reset { into: Input }
+    Inspect { edits: u64 }
     ReadOnly { ix: u64 }
     Restart
     Find
@@ -119,6 +129,11 @@ priv struct App {
     images: Vec<Image> = []
     volumes: Vec<Volume> = []
     usage: Vec<Usage> = []
+    // Recent readings of every running container, for the graphs.
+    tracks: Vec<Track> = []
+    metering: bool = false
+    // How far along the graphs the pointer is, from 0 to 1.
+    point: Option<f32> = .None
     loaded: bool = false
     images_loaded: bool = false
     volumes_loaded: bool = false
@@ -130,12 +145,17 @@ priv struct App {
     // Asks the window to show the last log line. The event loop clears it.
     log_end: bool = false
     folder: Folder = Folder {}
+    setup: Option<Setup> = .None
+    setup_error: str = ""
     term: Option<Term> = .None
     terms: u64 = 0
     fit: Option<Fit> = .None
     dialog: Dialog = .Closed
     form: Form = Form {}
     finder: Finder = Finder {}
+    // Counts edits of the image box, so its image is looked up once typing pauses.
+    image_edits: u64 = 0
+    inspecting: bool = false
     toast: Option<Toast> = .None
     toasts: u64 = 0
     // Containers, images and volumes with an action in flight.
@@ -158,7 +178,7 @@ priv struct App {
 }
 
 @derive(Copy, Eq)
-priv enum Lane { Read, Quick, Slow, Web }
+priv enum Lane { Read, Quick, Slow, Web, Meter }
 
 // Downloads and copies get their own lane, so a container still stops while an image arrives.
 pub fn Job.lane(job: Job) -> Lane {
@@ -166,7 +186,9 @@ pub fn Job.lane(job: Job) -> Lane {
         .Change { input: .Run { .. } | .Save { .. } | .Add { .. }, .. } => .Slow
         .Change { .. } => .Quick
         // A registry that never answers must not hold up the list.
-        .Look { .. } => .Web
+        .Look { .. } | .Inspect { .. } => .Web
+        // WSLC takes a second or two to measure, and the graphs ask often.
+        .Stats => .Meter
         _ => .Read
     }
 }
@@ -181,6 +203,8 @@ priv fn perform(move job: Job) -> Reply needs { Engine } {
             .Logs { id } => Reply.Logs { id: id.clone(), text: Engine.logs(id)? }
             .Files { id, path } => Reply.Files { id: id.clone(), path: path.clone(), rows: Engine.files(id, path)? }
             .Look { input } => Reply.Found { input: input.clone(), rows: Engine.look(input)? }
+            .Inspect { image } => Reply.Inspected { image: image.clone(), defaults: Engine.defaults(image)? }
+            .Setup { id } => Reply.Setup { setup: Engine.setup(id)? }
             .Change { input, label } => {
                 Engine.change(input)?
                 Reply.Changed { input: input.clone(), label: label.clone() }
@@ -207,11 +231,26 @@ pub fn App.refresh(mut s: App) {
             s.push(.Containers)
             s.push(.Volumes)
         }
-        .Containers => {
-            s.push(.Containers)
-            s.push(.Stats)
-        }
+        .Containers => s.push(.Containers)
     }
+}
+
+// Measures again, unless a measurement is under way or nothing is running.
+pub fn App.sample(mut s: App) {
+    if s.metering || (s.loaded && !s.rows.any({ row => row.state == "running" })) { return }
+    s.metering = true
+    s.push(.Stats)
+}
+
+priv fn App.record(mut s: App, move rows: Vec<Usage>) {
+    for row in rows {
+        let reading = row.reading(s.now_ns)
+        let ix: Option<u64> = s.tracks.find_index { track => track.id == row.id }
+        if ix is .Some(i) { s.tracks[i].add(move reading) } else { s.tracks.push(Track { id: row.id.clone(), readings: [move reading] }) }
+    }
+    let now = s.now_ns
+    s.tracks.retain { track => track.readings[track.readings.len() - 1].at_ns + SPAN_NS >= now }
+    s.usage = move rows
 }
 
 pub fn App.tail(mut s: App) {
@@ -234,6 +273,7 @@ pub fn App.list_folder(mut s: App, move path: str) {
 priv fn App.load_tab(mut s: App, mut cmds: ui.Cmds<Msg>) {
     match s.tab {
         .Logs => s.tail()
+        .Stats => s.sample()
         .Files => {
             if !s.folder.ready {
                 let path = s.folder.path.clone()
@@ -244,7 +284,8 @@ priv fn App.load_tab(mut s: App, mut cmds: ui.Cmds<Msg>) {
             s.open_shell()
             cmds.focus(TERM_ID)
         }
-        .Details => {}
+        // A container keeps the setup it was created with.
+        .Details => { if s.setup is .None { s.push(.Setup { id: s.selected.clone() }) } }
     }
 }
 
@@ -278,9 +319,12 @@ priv fn App.close_inspector(mut s: App) {
     s.close_shell()
     s.selected = ""
     s.expanded = false
+    s.point = .None
     s.log = ""
     s.log_ready = false
     s.folder = Folder {}
+    s.setup = .None
+    s.setup_error = ""
     s.filter.set("")
 }
 
@@ -370,7 +414,7 @@ priv fn done_text(input: Change, label: str) -> str {
             "stop" => "Stopped $label"
             _ => "Restarted $label"
         }
-        .Run { .. } => "Running $label"
+        .Run { .. } => "Started $label"
         .Delete { .. } => "Removed $label"
         .Save { .. } => "Saved $label"
         .Add { .. } => "Copied $label into the container"
@@ -395,12 +439,14 @@ priv fn App.settled(mut s: App, input: Change) {
             return
         }
     }
-    if !(input is .Save { .. }) { s.refresh() }
+    if input is .Save { .. } { return }
+    s.refresh()
+    s.sample()
 }
 
 priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
     let read = match reply {
-        .Changed { .. } | .Found { .. } => false
+        .Changed { .. } | .Found { .. } | .Inspected { .. } | .Stats { .. } => false
         .Failed { job, .. } => job.lane() == .Read
         _ => true
     }
@@ -429,7 +475,10 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             s.volumes_loaded = true
             s.error = ""
         }
-        .Stats { rows } => s.usage = move rows
+        .Stats { rows } => {
+            s.metering = false
+            s.record(move rows)
+        }
         .Logs { id, text } => {
             s.tailing = false
             if id != s.selected {
@@ -448,6 +497,8 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             s.folder.error = ""
         }
         .Found { input, rows } => s.answered(input, move rows, "")
+        .Inspected { image, defaults } => s.inspected(image, .Known { defaults })
+        .Setup { setup } => { if setup.id == s.selected { s.setup = .Some(move setup) } }
         .Changed { input, label } => {
             if input is .Run { .. } { s.form = Form {} }
             s.notify(mut cmds, done_text(input, label), .Ok)
@@ -458,8 +509,8 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             match job {
                 // The list keeps its last good rows and explains why they are stale.
                 .Containers | .Images | .Volumes => s.error = message.clone()
-                // CPU and memory are extras. The next refresh tries again.
-                .Stats => {}
+                // CPU and memory are extras. The next sample tries again.
+                .Stats => s.metering = false
                 .Logs { id } => {
                     s.tailing = false
                     if id != s.selected {
@@ -476,6 +527,8 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
                     s.folder.error = message.clone()
                 }
                 .Look { input } => s.answered(input, [], message)
+                .Inspect { image } => s.inspected(image, .Unknown { reason: message.clone() })
+                .Setup { id } => { if id == s.selected { s.setup_error = message.clone() } }
                 .Change { input, .. } => {
                     s.notify(mut cmds, message.clone(), .Danger)
                     s.settled(input)
@@ -554,6 +607,63 @@ priv fn App.answered(mut s: App, input: Lookup, move rows: Vec<Found>, error: st
     s.finder.ready = true
 }
 
+// The ports running containers hold on this PC.
+pub fn App.taken_ports(s: App) -> Vec<str> {
+    let taken: Vec<str> = []
+    for row in s.rows {
+        if row.state != "running" { continue }
+        for entry in row.ports.split(",") {
+            let left = entry.split("->")[0].split(":")
+            taken.push(left[left.len() - 1].trim())
+        }
+    }
+    move taken
+}
+
+// Forgets the last image. The next one is looked up at once, or when typing pauses.
+pub fn App.image_changed(mut s: App) {
+    s.image_edits += 1
+    s.form.run_next = false
+    if valid_name(s.form.image.value.trim(), true) { s.form.facts = .Checking } else { s.form.learn(.Unasked, []) }
+}
+
+priv fn App.inspect(mut s: App) {
+    if s.inspecting || !(s.form.facts is .Checking) { return }
+    s.inspecting = true
+    s.push(.Inspect { image: s.form.image.value.trim() })
+}
+
+priv fn App.inspected(mut s: App, image: str, move facts: Facts) {
+    s.inspecting = false
+    if !(s.form.facts is .Checking) { return }
+    if s.form.image.value.trim() != image {
+        s.inspect()
+        return
+    }
+    let known = facts is .Known { .. }
+    s.form.learn(move facts, s.taken_ports())
+    // Without the image's ports, leave the form open to say so. Pressing Run again goes ahead.
+    if std.mem.take(mut s.form.run_next) && known && s.dialog is .Run { s.submit() }
+}
+
+priv fn App.submit(mut s: App) {
+    if s.form.facts is .Checking {
+        s.form.run_next = true
+        s.inspect()
+        return
+    }
+    let spec = s.form.spec()
+    if (try run_arguments(spec)) is .Err(problem) {
+        s.form.error = problem.message.clone()
+        return
+    }
+    let label = if spec.name.is_empty() { spec.image.clone() } else { spec.name.clone() }
+    s.dialog = .Closed
+    s.page = .Containers
+    s.starting += 1
+    s.push(.Change { input: .Run { spec }, label })
+}
+
 priv fn App.take(mut s: App, name: str, mut cmds: ui.Cmds<Msg>) {
     let (source, repo) = (s.finder.source, s.finder.repo.clone())
     if source != .Local && repo.is_empty() {
@@ -564,6 +674,8 @@ priv fn App.take(mut s: App, name: str, mut cmds: ui.Cmds<Msg>) {
     }
     s.form.image.set(if source == .Local { name.clone() } else { online_reference(source, repo, name) })
     s.form.error = ""
+    s.image_changed()
+    s.inspect()
     s.dialog = .Run
     cmds.focus(IMAGE_ID)
 }
@@ -579,14 +691,21 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Filter { group } => s.group = group
         .Typed { into, change } => {
-            let before = s.finder.query.value.clone()
+            let (query, image) = (s.finder.query.value.clone(), s.form.image.value.clone())
             s.field(into, change)
-            if into == .Find && s.finder.query.value != before { s.look_soon(mut cmds) }
+            if into == .Find && s.finder.query.value != query { s.look_soon(mut cmds) }
+            if into == .Image && s.form.image.value != image {
+                s.image_changed()
+                cmds.after(std.time.millis(700), .Inspect { edits: s.image_edits })
+            }
         }
         .Tick => { if s.reading == 0 { s.refresh() } }
         .FollowTick => s.tail()
+        .Sample => s.sample()
+        .Point { at } => s.point = at
         .Refresh => {
             s.refresh()
+            s.sample()
             s.tail()
             if s.tab == .Files && !s.selected.is_empty() {
                 let path = s.folder.path.clone()
@@ -609,6 +728,7 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 s.follow = true
             }
             s.tab = tab
+            s.point = .None
             s.load_tab(mut cmds)
         }
         .Expand => s.expanded = !s.expanded
@@ -635,15 +755,25 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let run = dialog is .Run
             s.dialog = move dialog
             s.form.error = ""
+            s.form.run_next = false
             if run { cmds.focus(IMAGE_ID) }
         }
         .RunImage { image } => {
             s.form = Form {}
             s.form.image.set(image)
+            s.image_changed()
+            s.inspect()
             s.dialog = .Run
         }
         .AddRow { list } => s.form.add(list)
         .DropRow { list, ix } => s.form.drop_row(list, ix)
+        .Expose => s.form.publish_exposed(s.taken_ports())
+        .Reset { into } => match into {
+            .Entrypoint => s.form.entrypoint.set("")
+            .Command => s.form.command.set("")
+            _ => {}
+        }
+        .Inspect { edits } => { if edits == s.image_edits { s.inspect() } }
         .ReadOnly { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].read_only = !s.form.mounts[ix].read_only } }
         .Restart => s.form.restart = !s.form.restart
         .Find => {
@@ -667,16 +797,7 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 if rows.is_empty() { s.look() } else { s.take(rows[0].name, mut cmds) }
                 return
             }
-            let spec = s.form.spec()
-            if (try run_arguments(spec)) is .Err(problem) {
-                s.form.error = problem.message.clone()
-                return
-            }
-            let label = if spec.name.is_empty() { spec.image.clone() } else { spec.name.clone() }
-            s.dialog = .Closed
-            s.page = .Containers
-            s.starting += 1
-            s.push(.Change { input: .Run { spec }, label })
+            s.submit()
         }
         .Act { op, id, name } => {
             if s.busy.contains(id) { return }

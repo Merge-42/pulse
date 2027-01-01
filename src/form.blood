@@ -8,6 +8,8 @@ priv enum Input {
     Find
     Image
     Name
+    Entrypoint
+    Command
     Host { ix: u64 }
     Port { ix: u64 }
     Variable { ix: u64 }
@@ -33,10 +35,17 @@ priv struct MountRow {
 
 priv struct Form {
     image: ui.TextField = ui.TextField {}
+    facts: Facts = .Unasked
+    // The exposed ports that were filled in, to take out again when the image changes.
+    filled: Vec<str> = []
+    // Run was pressed before the image's ports were known.
+    run_next: bool = false
     name: ui.TextField = ui.TextField {}
-    ports: Vec<Pair> = [Pair {}]
+    ports: Vec<Pair> = []
     variables: Vec<Pair> = []
     mounts: Vec<MountRow> = []
+    entrypoint: ui.TextField = ui.TextField {}
+    command: ui.TextField = ui.TextField {}
     restart: bool = false
     error: str = ""
 }
@@ -62,6 +71,8 @@ pub fn Form.edit(mut f: Form, into: Input, change: ui.FieldChange) {
     match into {
         .Image => { let _ = f.image.apply_change(change) }
         .Name => { let _ = f.name.apply_change(change) }
+        .Entrypoint => { let _ = f.entrypoint.apply_change(change) }
+        .Command => { let _ = f.command.apply_change(change) }
         .Host { ix } if ix < f.ports.len() => { let _ = f.ports[ix].left.apply_change(change) }
         .Port { ix } if ix < f.ports.len() => { let _ = f.ports[ix].right.apply_change(change) }
         .Variable { ix } if ix < f.variables.len() => { let _ = f.variables[ix].left.apply_change(change) }
@@ -70,6 +81,72 @@ pub fn Form.edit(mut f: Form, into: Input, change: ui.FieldChange) {
         .Target { ix } if ix < f.mounts.len() => { let _ = f.mounts[ix].target.apply_change(change) }
         _ => {}
     }
+}
+
+pub fn Form.defaults(f: Form) -> Option<Defaults> {
+    match f.facts { .Known { defaults } => .Some(defaults.clone()), _ => .None }
+}
+
+pub fn Form.publishes(f: Form, port: str) -> bool {
+    f.ports.any { row => plain_port(row.right.value) == port }
+}
+
+// The ports the image exposes that no row publishes.
+pub fn Form.unpublished(f: Form) -> Vec<str> {
+    match f.facts { .Known { defaults } => defaults.ports.filter { port => !f.publishes(port) }, _ => [] }
+}
+
+// An image can expose thousands of ports. The rest stay listed as not published.
+priv const MAX_FILLED: u64 = 20
+
+// Adds a row for each exposed port without one. `taken` lists ports already used on this PC.
+pub fn Form.publish_exposed(mut f: Form, taken: Vec<str>) {
+    let used = taken.clone()
+    for row in f.ports { used.push(row.left.value.trim()) }
+    let missing = f.unpublished()
+    missing.truncate(MAX_FILLED)
+    for port in missing {
+        let row = Pair {}
+        let host = host_port(port, used)
+        row.left.set(host)
+        row.right.set(port)
+        used.push(move host)
+        f.ports.push(move row)
+    }
+}
+
+// Replaces what the last image filled in, and keeps rows the user added.
+pub fn Form.learn(mut f: Form, move facts: Facts, taken: Vec<str>) {
+    let now: Vec<str> = match facts { .Known { defaults } => defaults.ports.clone(), _ => [] }
+    let before = std.mem.take(mut f.filled)
+    f.ports.retain { row =>
+        let port = plain_port(row.right.value)
+        let blank = row.left.value.trim().is_empty() && row.right.value.trim().is_empty()
+        !blank && (now.contains(port) || !before.contains(port))
+    }
+    f.facts = move facts
+    f.filled = move now
+    f.publish_exposed(taken)
+}
+
+// Everything the container will run, or nothing when that is not known.
+pub fn Form.starts(f: Form) -> Option<Vec<str>> {
+    let .Ok(entrypoint) = try words(f.entrypoint.value) else { return .None }
+    let .Ok(command) = try words(f.command.value) else { return .None }
+    let all: Vec<str> = []
+    if !entrypoint.is_empty() {
+        for i in 0..entrypoint.len() {
+            // An empty pair of quotes means no entrypoint.
+            if i > 0 || !entrypoint[0].is_empty() { all.push(entrypoint[i].clone()) }
+        }
+        all.append_move(move command)
+        return .Some(move all)
+    }
+    let .Some(image) = f.defaults() else { return .None }
+    all = image.entrypoint.clone()
+    let rest = if command.is_empty() { image.command.clone() } else { move command }
+    all.append_move(move rest)
+    .Some(move all)
 }
 
 // Rows left completely blank are ignored. A value keeps its spaces.
@@ -89,5 +166,8 @@ pub fn Form.spec(f: Form) -> RunSpec {
             mounts.push(Mount { source, target, read_only: row.read_only })
         }
     }
-    RunSpec { image: f.image.value.trim(), name: f.name.value.trim(), ports, variables, mounts, restart: f.restart }
+    RunSpec {
+        image: f.image.value.trim(), name: f.name.value.trim(), ports, variables, mounts, restart: f.restart
+        entrypoint: f.entrypoint.value.trim(), command: f.command.value.trim()
+    }
 }

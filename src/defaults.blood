@@ -1,0 +1,113 @@
+namespace bloody
+
+// What an image starts and which ports it exposes, unless a run says otherwise.
+priv struct Defaults {
+    entrypoint: Vec<str> = []
+    command: Vec<str> = []
+    // `80`, or `53/udp`, as the run form writes them.
+    ports: Vec<str> = []
+}
+
+// How one container was created, next to what its image says.
+priv struct Setup {
+    id: str
+    entrypoint: Vec<str> = []
+    command: Vec<str> = []
+    // The container ports it publishes.
+    ports: Vec<str> = []
+    // Missing when the image was removed since.
+    image: Option<Defaults> = .None
+}
+
+// What the run form knows about the image in its box.
+priv enum Facts {
+    Unasked
+    Checking
+    Known { defaults: Defaults }
+    Unknown { reason: str }
+}
+
+// An object whose fields Bloody has no use for.
+@derive(Copy, std.Json)
+priv struct Opaque {}
+
+// Never decode `Env` here. It can hold passwords.
+@derive(std.Json)
+priv struct ImageConfig {
+    @std.Json(rename: "Entrypoint") entrypoint: Option<Vec<str>> = .None,
+    @std.Json(rename: "Cmd") command: Option<Vec<str>> = .None,
+    @std.Json(rename: "ExposedPorts") ports: Option<std.Map<str, Opaque>> = .None,
+}
+
+@derive(std.Json)
+priv struct InspectedImage { @std.Json(rename: "Config") config: Option<ImageConfig> = .None }
+
+@derive(std.Json)
+priv struct InspectedContainer {
+    @std.Json(rename: "Image") image: str,
+    @std.Json(rename: "Config") config: ImageConfig,
+    @std.Json(rename: "Ports") ports: Option<std.Map<str, Option<Vec<Opaque>>>> = .None,
+}
+
+// `80/tcp` and `80` are the same port. Empty when it is neither TCP nor UDP.
+priv fn plain_port(port: str) -> str {
+    let parts = port.trim().split("/")
+    if parts.len() > 2 || !valid_port(parts[0]) { return "" }
+    if parts.len() == 1 || parts[1] == "tcp" { return parts[0].clone() }
+    if parts[1] == "udp" { "${parts[0]}/udp" } else { "" }
+}
+
+priv fn port_number(port: str) -> u64 { std.num.parse_u64(port.split("/")[0]) ?? 0 }
+
+priv fn plain_ports(move ports: Vec<str>) -> Vec<str> {
+    let out = ports.map({ port => plain_port(port) }).filter({ port => !port.is_empty() })
+    out.sort_by { a, b => port_number(a).cmp(port_number(b)) }
+    move out
+}
+
+pub fn ImageConfig.defaults(config: ImageConfig) -> Defaults {
+    let ports: Vec<str> = match config.ports { .Some(all) => all.keys(), .None => [] }
+    let entrypoint: Vec<str> = match config.entrypoint { .Some(all) => all.clone(), .None => [] }
+    let command: Vec<str> = match config.command { .Some(all) => all.clone(), .None => [] }
+    Defaults { entrypoint, command, ports: plain_ports(move ports) }
+}
+
+priv fn unreadable() -> Problem { Problem { message: "Unrecognized WSLC output. Check wslc.exe version and refresh." } }
+
+priv fn image_defaults(raw: str) -> Defaults fails { Problem } {
+    let all = std.json.decode<Vec<InspectedImage>>(raw) ?? fail unreadable()
+    if all.is_empty() { fail unreadable() }
+    match all[0].config { .Some(config) => config.defaults(), .None => Defaults {} }
+}
+
+// Also returns the exact image the container came from.
+priv fn container_setup(id: str, raw: str) -> (Setup, str) fails { Problem } {
+    let all = std.json.decode<Vec<InspectedContainer>>(raw) ?? fail unreadable()
+    if all.is_empty() { fail unreadable() }
+    let own = all[0].config.defaults()
+    let ports: Vec<str> = match all[0].ports { .Some(map) => map.keys(), .None => [] }
+    let setup = Setup { id: id.clone(), entrypoint: own.entrypoint.clone(), command: own.command.clone(), ports: plain_ports(move ports) }
+    (move setup, all[0].image.clone())
+}
+
+// Writes words so that `words` reads the same ones back.
+priv fn quoted(all: Vec<str>) -> str {
+    std.text.join(all.map { word => quoted_word(word) }, " ")
+}
+
+priv fn quoted_word(word: str) -> str {
+    let plain = !word.is_empty()
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b <= ' ' || b == '"' || b == '\'' || b == '\\' || b == '$' || b == '`' || b == '&' || b == '|' || b == ';' || b == '*' || b == '<' || b == '>' { plain = false }
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+// Windows programs often hold the low ports, so 80 becomes 8080 and 443 becomes 8443.
+priv fn host_port(port: str, taken: Vec<str>) -> str {
+    let wanted = port_number(port)
+    let n = if wanted < 1024 { wanted + 8000 } else { wanted }
+    while n < 65535 && taken.contains("$n") { n += 1 }
+    "$n"
+}

@@ -1,0 +1,158 @@
+namespace bloody
+
+// WSLC reports only what a container uses right now, so Bloody keeps the last few minutes itself.
+
+priv const SPAN_NS: u64 = 300_000_000_000
+// Readings further apart than this are not joined. The container was stopped in between.
+priv const GAP_NS: u64 = 20_000_000_000
+// One canvas draws 256 strokes at most, which has to cover two lines, the grid and the cursor.
+priv const MAX_READINGS: u64 = 120
+
+@derive(Copy, Eq)
+priv enum Measure { Cpu, Memory, Received, Sent, Read, Written }
+
+// Network and disk figures are totals since the container started.
+priv struct Reading {
+    at_ns: u64
+    cpu: Option<f64> = .None
+    memory: Option<f64> = .None
+    limit: Option<f64> = .None
+    received: Option<f64> = .None
+    sent: Option<f64> = .None
+    read: Option<f64> = .None
+    written: Option<f64> = .None
+}
+
+priv struct Track {
+    id: str
+    readings: Vec<Reading> = []
+}
+
+@derive(Copy)
+priv struct Point {
+    at_ns: u64
+    value: f64
+    // Whether a line leads here from the point before.
+    joined: bool
+}
+
+// "99.94%", "1.738MiB" and "646B" as plain numbers.
+priv fn quantity(text: str) -> Option<f64> {
+    let s = text.trim()
+    let end: u64 = 0
+    while end < s.len() && (std.text.is_ascii_digit(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+    let value = std.num.parse_f64(s[..end]) ?? return .None
+    let scale = match std.text.lower(s[end..].trim()) {
+        "" | "%" | "b" => 1.0
+        "kb" => 1.0e3
+        "mb" => 1.0e6
+        "gb" => 1.0e9
+        "tb" => 1.0e12
+        "kib" => 1024.0
+        "mib" => 1048576.0
+        "gib" => 1073741824.0
+        "tib" => 1099511627776.0
+        _ => return .None
+    }
+    if std.f64.is_finite(value) { .Some(value * scale) } else { .None }
+}
+
+// Splits "1.738MiB / 15.46GiB" into its two amounts.
+priv fn both(text: str) -> (Option<f64>, Option<f64>) {
+    let parts = text.split("/")
+    if parts.len() == 2 { (quantity(parts[0]), quantity(parts[1])) } else { (quantity(text), .None) }
+}
+
+pub fn Usage.reading(usage: Usage, at_ns: u64) -> Reading {
+    let (memory, limit) = both(usage.memory)
+    let (received, sent) = both(usage.network)
+    let (read, written) = both(usage.disk)
+    Reading { at_ns, cpu: quantity(usage.cpu), memory, limit, received, sent, read, written }
+}
+
+priv fn Reading.of(r: Reading, measure: Measure) -> Option<f64> {
+    match measure {
+        .Cpu => r.cpu
+        .Memory => r.memory
+        .Received => r.received
+        .Sent => r.sent
+        .Read => r.read
+        .Written => r.written
+    }
+}
+
+// What a graph plots: CPU and memory as read, and the totals as bytes per second.
+pub fn Track.points(t: Track, measure: Measure) -> Vec<Point> {
+    let out: Vec<Point> = []
+    let level = measure == .Cpu || measure == .Memory
+    for i in 0..t.readings.len() {
+        let now = t.readings[i]
+        let .Some(amount) = now.of(measure) else { continue }
+        let value = amount
+        if !level {
+            if i == 0 { continue }
+            let before = t.readings[i - 1]
+            let .Some(earlier) = before.of(measure) else { continue }
+            // A restarted container counts from zero again.
+            if amount < earlier || now.at_ns <= before.at_ns || now.at_ns - before.at_ns > GAP_NS { continue }
+            value = (amount - earlier) * 1.0e9 / (now.at_ns - before.at_ns).to_f64()
+        }
+        let joined = out.len() > 0 && now.at_ns - out[out.len() - 1].at_ns <= GAP_NS
+        out.push(Point { at_ns: now.at_ns, value, joined })
+    }
+    move out
+}
+
+pub fn Track.add(mut t: Track, move reading: Reading) {
+    let now = reading.at_ns
+    t.readings.push(move reading)
+    // The one reading before the graph's left edge stays, so the line reaches that edge.
+    while t.readings.len() > MAX_READINGS || (t.readings.len() > 1 && t.readings[1].at_ns + SPAN_NS < now) {
+        let _ = t.readings.try_remove(0)
+    }
+}
+
+// When the reading nearest to a moment was taken. None before the first.
+pub fn Track.nearest(t: Track, at_ns: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = std.u64.MAX
+    for r in t.readings {
+        let apart = if r.at_ns > at_ns { r.at_ns - at_ns } else { at_ns - r.at_ns }
+        if apart < least {
+            least = apart
+            best = .Some(r.at_ns)
+        }
+    }
+    best
+}
+
+// The top of a graph's scale: a round number whose half is round too.
+priv fn ceiling(top: f64, measure: Measure) -> f64 {
+    if measure != .Cpu {
+        let bytes: f64 = 1024.0
+        while bytes < top { bytes = bytes * 2.0 }
+        return bytes
+    }
+    let tens: f64 = 10.0
+    loop {
+        for step in [1.0f64, 2.0, 4.0] { if tens * step >= top { return tens * step } }
+        tens = tens * 10.0
+    }
+}
+
+priv fn amount_label(value: f64, measure: Measure) -> str {
+    match measure {
+        .Cpu => "${std.text.fmt_f64_fixed(value, 2)}%"
+        .Memory => size_label(value.to_u64())
+        _ => "${size_label(value.to_u64())}/s"
+    }
+}
+
+priv fn scale_label(value: f64, measure: Measure) -> str {
+    if measure == .Cpu { "${value.to_u64()}%" } else { size_label(value.to_u64()).replace(".0 ", " ") }
+}
+
+priv fn age_label(ns: u64) -> str {
+    let seconds = ns / 1_000_000_000
+    if seconds < 60 { "$seconds s ago" } else { "${seconds / 60} min ${seconds % 60} s ago" }
+}

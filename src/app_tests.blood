@@ -19,6 +19,7 @@ priv fn say(mut s: App, move msg: Msg) needs { Engine } {
 priv fn demo_app() -> App needs { Engine } {
     let s = App { demo: true }
     s.refresh()
+    s.sample()
     settle(mut s)
     move s
 }
@@ -66,7 +67,7 @@ test "the run form explains bad input and keeps it" {
     provide { Engine.Demo } {
         let s = demo_app()
         say(mut s, .RunImage { image: "nginx:alpine" })
-        s.form.ports[0].left.set("8081")
+        s.form.ports[0].right.set("")
         press(mut s, in_dialog("run").child("submit"))
         assert s.dialog is .Run
         assert s.form.error.contains("both ports")
@@ -190,6 +191,7 @@ test "the run form builds lists of ports, variables and mounts" {
         press(mut s, form.child("variables-heading").child("add"))
         press(mut s, form.child("mounts-heading").child("add"))
         press(mut s, form.child("ports-heading").child("add"))
+        press(mut s, form.child("ports-heading").child("add"))
         assert s.form.ports.len() == 2 && s.form.variables.len() == 1 && s.form.mounts.len() == 1
         press(mut s, form.child("port-1").child("drop"))
         press(mut s, form.child("mount-0").child("to").child("read-only").child("action"))
@@ -305,7 +307,7 @@ test "long copies and downloads leave the quick lane free" {
     assert lane_of(.Lifecycle { op: "stop", id: id.clone() }) == .Quick
     assert lane_of(.Run { spec: RunSpec { image: "nginx" } }) == .Slow
     assert lane_of(.Save { id, path: "/x", folder: false, target: "C:\\x" }) == .Slow
-    assert Job.Stats.lane() == .Read
+    assert Job.Stats.lane() == .Meter
 }
 
 priv fn inside(inner: Option<ui.Rect>, outer: ui.Rect) -> bool {
@@ -448,5 +450,229 @@ test "the picker fits the smallest window" {
         for part in [PICKER, PICKER.child("sources"), PICKER.child("query"), PICKER.child("found").index(1), PICKER.child("buttons").child("back")] {
             assert inside(w.rect_of(part), small)
         }
+    }
+}
+
+test "the run form passes on an entrypoint and a command" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .RunImage { image: "nginx:alpine" })
+        s.form.entrypoint.set(" sh -c ")
+        s.form.command.set("'sleep 60")
+        press(mut s, in_dialog("run").child("submit"))
+        assert s.dialog is .Run && s.form.error.contains("closing")
+        s.form.command.set("'sleep 60'")
+        let spec = s.form.spec()
+        assert spec.entrypoint == "sh -c" && spec.command == "'sleep 60'"
+        press(mut s, in_dialog("run").child("submit"))
+        assert s.dialog is .Closed && s.rows.len() == 7
+    }
+}
+
+priv const FORM: ui.Id = ui.key("root").child("run").child("center").child("middle").child("panel").child("form")
+priv const INSPECTOR: ui.Id = ui.key("root").child("page").child("inspector")
+
+// Whether the run form shows `part` once it is laid out in a tall window.
+priv fn shows(s: App, part: ui.Id) -> bool {
+    let w = ui.Scene.open<Msg>(2048, 1180.0, 900.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+    w.rect_of(part) is .Some(_)
+}
+
+test "the run form publishes what the image exposes and says so" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        // `gateway` already holds 8080.
+        say(mut s, .RunImage { image: "nginx:alpine" })
+        assert s.form.ports.len() == 1 && s.form.ports[0].left.value == "8081" && s.form.ports[0].right.value == "80"
+        assert shows(s, FORM.child("port-0")) && !shows(s, FORM.child("unpublished"))
+        assert port_note(s.form).starts_with("This image exposes 80.")
+        // A removed port is named, and one click brings it back.
+        press(mut s, FORM.child("port-0").child("drop"))
+        assert s.form.ports.is_empty() && s.form.unpublished() == ["80"]
+        assert shows(s, FORM.child("unpublished"))
+        press(mut s, FORM.child("unpublished").child("publish"))
+        assert s.form.unpublished().is_empty() && s.form.ports.len() == 1
+        press(mut s, in_dialog("run").child("submit"))
+        assert s.rows.any({ row => row.ports == "127.0.0.1:8081->80/tcp" })
+    }
+}
+
+test "another image replaces the exposed ports and keeps added ones" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .RunImage { image: "axllent/mailpit:latest" })
+        assert s.form.ports.map({ row => row.right.value.clone() }) == ["1025", "1110", "8025"]
+        say(mut s, .AddRow { list: .Ports })
+        s.form.ports[3].left.set("9000")
+        s.form.ports[3].right.set("9001")
+        say(mut s, .Find)
+        say(mut s, .Take { name: "redis:7-alpine" })
+        assert s.form.ports.map({ row => row.right.value.clone() }) == ["9001", "6379"]
+        // `session-cache` holds 6379 on this PC.
+        assert s.form.ports[1].left.value == "6380"
+        say(mut s, .Find)
+        say(mut s, .Take { name: "node:20-alpine" })
+        assert s.form.ports.len() == 1 && port_note(s.form) == "This image exposes no ports."
+    }
+}
+
+test "the entrypoint and command show the image's own until they are overridden" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .RunImage { image: "nginx:alpine" })
+        let (entrypoint, command) = (half(s.form, false), half(s.form, true))
+        assert entrypoint.hint == "/docker-entrypoint.sh" && entrypoint.origin == DEFAULT
+        assert command.hint == "nginx -g 'daemon off;'" && command.origin == DEFAULT
+        assert !shows(s, FORM.child("entrypoint-heading").child("reset")) && shows(s, FORM.child("starts"))
+        assert quoted(s.form.starts() ?? []) == "/docker-entrypoint.sh nginx -g 'daemon off;'"
+        // Showing the default overrides nothing.
+        assert s.form.spec().entrypoint.is_empty() && s.form.spec().command.is_empty()
+        s.form.command.set("nginx -T")
+        assert quoted(s.form.starts() ?? []) == "/docker-entrypoint.sh nginx -T"
+        assert half(s.form, true).origin == OVERRIDDEN && half(s.form, false).origin == DEFAULT
+        s.form.command.set("")
+        s.form.entrypoint.set("sh -c")
+        assert half(s.form, false).origin == OVERRIDDEN && half(s.form, true).origin == NOT_USED
+        assert shows(s, FORM.child("entrypoint-was"))
+        assert quoted(s.form.starts() ?? []) == "sh -c"
+        s.form.entrypoint.set("\"\"")
+        assert s.form.starts() is .Some(all) && all.is_empty()
+        press(mut s, FORM.child("entrypoint-heading").child("reset"))
+        assert s.form.entrypoint.value.is_empty() && half(s.form, false).origin == DEFAULT
+    }
+}
+
+test "running before the image is checked waits for its ports" {
+    let s = App { demo: false }
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.dialog = .Run
+    s.form.image.set("nginx")
+    s.image_changed()
+    // The pause after typing has not ended yet. Running checks at once.
+    update(mut s, .Submit, mut cmds)
+    assert s.outbox.len() == 1 && s.outbox[0].lane() == .Web && s.starting == 0 && s.reading == 0
+    // An answer for an older name asks again.
+    s.form.image.set("redis")
+    s.image_changed()
+    update(mut s, .Submit, mut cmds)
+    assert s.outbox.len() == 1
+    update(mut s, .Arrived { reply: .Inspected { image: "nginx", defaults: Defaults { ports: ["80"] } } }, mut cmds)
+    assert s.form.ports.is_empty() && s.outbox.len() == 2 && s.dialog is .Run
+    update(mut s, .Arrived { reply: .Inspected { image: "redis", defaults: Defaults { ports: ["6379"] } } }, mut cmds)
+    assert s.dialog is .Closed && s.starting == 1
+    let ran = s.outbox[2]
+    assert ran is .Change { input: .Run { spec }, .. } && spec.ports[0].container == "6379"
+}
+
+test "an image nobody can read still runs, after saying so" {
+    let s = App { demo: false }
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .RunImage { image: "corp.example/app:1" }, mut cmds)
+    update(mut s, .Submit, mut cmds)
+    update(mut s, .Arrived { reply: .Failed { job: .Inspect { image: "corp.example/app:1" }, message: "It isn't on this PC." } }, mut cmds)
+    assert s.dialog is .Run && s.starting == 0 && s.reading == 0
+    assert port_note(s.form).contains("It isn't on this PC.") && shows(s, FORM.child("ports-note"))
+    assert half(s.form, false).hint == "Set by the image" && half(s.form, false).origin == DEFAULT
+    update(mut s, .Submit, mut cmds)
+    assert s.dialog is .Closed && s.starting == 1
+}
+
+test "details compare a container with its image" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .Select { id: s.rows[3].id.clone(), tab: .Details })
+        assert s.reading == 0 && s.setup is .Some(_)
+        let facts = setup_facts(s)
+        assert facts[0].value == "/docker-entrypoint.sh" && facts[0].origin == DEFAULT && facts[1].origin == DEFAULT
+        assert facts[2].value == "80, all published"
+        say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Details })
+        assert setup_facts(s)[1].value == "npm start  (image: node)" && setup_facts(s)[1].origin == OVERRIDDEN
+        // A container created with its own entrypoint and no ports says both.
+        say(mut s, .Close)
+        say(mut s, .RunImage { image: "nginx:alpine" })
+        s.form.entrypoint.set("sleep 60")
+        say(mut s, .DropRow { list: .Ports, ix: 0 })
+        say(mut s, .Submit)
+        say(mut s, .Select { id: s.rows[6].id.clone(), tab: .Details })
+        let facts = setup_facts(s)
+        assert facts[0].value == "sleep  (image: /docker-entrypoint.sh)" && facts[0].origin == OVERRIDDEN
+        assert facts[2].value == "80, not published: 80" && shows(s, INSPECTOR.child("facts"))
+    }
+}
+
+priv const GRAPHS: ui.Id = ui.key("root").child("page").child("inspector").child("usage")
+
+// Measures the demo containers every three seconds, as the open graphs do.
+priv fn measure_for(mut s: App, times: u64) needs { Engine } {
+    for _ in 0..times {
+        s.now_ns += 3_000_000_000
+        say(mut s, .Sample)
+    }
+}
+
+test "usage history builds for every running container, one measurement at a time" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        measure_for(mut s, 5)
+        assert s.tracks.len() == 4 && s.tracks[3].readings.len() == 6 && s.usage.len() == 4
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        update(mut s, .Sample, mut cmds)
+        update(mut s, .Sample, mut cmds)
+        assert s.outbox.len() == 1 && s.reading == 0
+        s.outbox.clear()
+        // A failed measurement doesn't stop the next one.
+        update(mut s, .Arrived { reply: .Failed { job: .Stats, message: "busy" } }, mut cmds)
+        assert s.error == "" && !s.metering
+        // Histories end five minutes after their container does.
+        say(mut s, .Act { op: "stop", id: s.rows[3].id.clone(), name: "gateway" })
+        measure_for(mut s, 99)
+        assert s.tracks.len() == 4
+        measure_for(mut s, 2)
+        assert s.tracks.len() == 3
+        // Nothing running, nothing to ask.
+        for i in 0..3 { say(mut s, .Act { op: "stop", id: s.rows[i].id.clone(), name: "" }) }
+        update(mut s, .Sample, mut cmds)
+        assert s.outbox.is_empty()
+    }
+}
+
+test "graphs fit every window, and pointing at one reads the past" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        measure_for(mut s, 110)
+        say(mut s, .Select { id: s.rows[0].id.clone(), tab: .Stats })
+        for (width, height, expanded) in [(900.0f32, 520.0f32, false), (900.0, 520.0, true), (1180.0, 760.0, false), (1920.0, 1080.0, true)] {
+            s.expanded = expanded
+            let window = ui.Rect { x: 0.0, y: 0.0, w: width, h: height }
+            let w = ui.Scene.open<Msg>(1024, width, height)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+            for (row, title) in [(0u64, "CPU"), (0, "Memory"), (if expanded { 1 } else { 0 }, "Network"), (if expanded { 1 } else { 0 }, "Disk")] {
+                let card = GRAPHS.index(row).child(title)
+                assert inside(w.rect_of(card.child("span").child("to")), window)
+                let .Some(area) = w.rect_of(card.child("plot").child("area")) else { assert false; return }
+                assert area.w > 100.0 && area.h >= 60.0
+            }
+            assert inside(w.rect_of(ui.key("root").child("page").child("inspector").child("bar").child("close")), window)
+            for canvas in w.slab.v.decl.canvases { assert canvas.dropped == 0 }
+        }
+        let w = ui.Scene.open<Msg>(1024, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        s.expanded = false
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        let .Some(area) = w.rect_of(GRAPHS.index(0).child("CPU").child("plot").child("area")) else { assert false; return }
+        let move_to = ui.Input.Move { x: area.x + area.w / 2.0, y: area.y + 20.0 }
+        w.input_with(mut s, move_to, view, { mut s, move msg, move cmds =>
+            update(mut s, move msg, mut cmds)
+            move cmds
+        })
+        assert s.point is .Some(x) && x > 0.49 && x < 0.51
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        assert w.rect_of(GRAPHS.index(0).child("Disk").child("head").child("age")) is .Some(_)
+        say(mut s, .Select { id: s.rows[1].id.clone(), tab: .Stats })
+        assert s.point is .None
     }
 }

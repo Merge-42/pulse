@@ -5,7 +5,11 @@ priv struct Sandbox {
     rows: Vec<Container>,
     images: Vec<Image>,
     volumes: Vec<Volume>,
+    // Containers that replace part of what their image says.
+    setups: Vec<Setup>,
     next: u64 = 1,
+    // Counts measurements, which makes the simulated usage move.
+    measured: u64 = 0,
 }
 
 priv fn sample(key: str, name: str, running: bool, image: str, ports: str, mounts: str) -> Container {
@@ -45,7 +49,60 @@ priv fn samples() -> Sandbox {
             Volume { name: "invoices", driver: "guest" }, Volume { name: "orders-data-backup", driver: "guest" },
             Volume { name: std.text.repeat("70ec41b9", 8), driver: "guest" },
         ]
+        setups: [
+            Setup { id: std.text.repeat("d184b2c7", 8), entrypoint: ["docker-entrypoint.sh"], command: ["npm", "start"], ports: ["3000"] },
+            Setup { id: std.text.repeat("f57ae2d0", 8), entrypoint: ["python", "-u"], command: ["worker.py"] },
+        ]
     }
+}
+
+// Every tag of a known image starts the same program.
+priv fn demo_defaults(image: str) -> Option<Defaults> {
+    let (start, command, ports): (str, str, Vec<str>) = match image.split(":")[0] {
+        "nginx" => ("/docker-entrypoint.sh", "nginx -g 'daemon off;'", ["80"])
+        "node" => ("docker-entrypoint.sh", "node", [])
+        "postgres" => ("docker-entrypoint.sh", "postgres", ["5432"])
+        "redis" => ("docker-entrypoint.sh", "redis-server", ["6379"])
+        "python" => ("", "python3", [])
+        "axllent/mailpit" => ("/mailpit", "", ["1025", "1110", "8025"])
+        "nginx/nginx-ingress" => ("/nginx-ingress", "", ["80", "443"])
+        "quay.io/prometheus/prometheus" => ("/bin/prometheus", "--config.file=/etc/prometheus/prometheus.yml", ["9090"])
+        "quay.io/keycloak/keycloak" => ("/opt/keycloak/bin/kc.sh", "", ["8080", "8443", "9000"])
+        _ => return .None
+    }
+    .Some(Defaults { entrypoint: words(start) ?? [], command: words(command) ?? [], ports })
+}
+
+// What WSLC would record for a container with this entrypoint and command.
+priv fn created(id: str, spec: RunSpec) -> Setup {
+    let image = demo_defaults(spec.image) ?? Defaults {}
+    let (entrypoint, command): (Vec<str>, Vec<str>) = (words(spec.entrypoint) ?? [], words(spec.command) ?? [])
+    let ports = spec.ports.map { port => plain_port(port.container) }
+    if entrypoint.is_empty() {
+        let rest = if command.is_empty() { image.command.clone() } else { move command }
+        return Setup { id: id.clone(), entrypoint: image.entrypoint.clone(), command: move rest, ports }
+    }
+    let rest: Vec<str> = []
+    for i in 1..entrypoint.len() { rest.push(entrypoint[i].clone()) }
+    rest.append_move(move command)
+    Setup { id: id.clone(), entrypoint: [entrypoint[0].clone()], command: move rest, ports }
+}
+
+priv fn Sandbox.setup(s: Sandbox, id: str) -> Option<Setup> {
+    let found: Option<Container> = s.rows.find { row => row.id == id }
+    let .Some(row) = found else { return .None }
+    let image = demo_defaults(row.image)
+    let known: Option<Setup> = s.setups.find { setup => setup.id == id }
+    let setup = match move known {
+        .Some(one) => move one
+        .None => {
+            let one = created(id, RunSpec { image: row.image.clone() })
+            if image is .Some(own) { one.ports = own.ports.clone() }
+            move one
+        }
+    }
+    setup.image = move image
+    .Some(move setup)
 }
 
 priv fn in_use() -> Problem { Problem { message: "That item is in use by a container." } }
@@ -65,9 +122,10 @@ priv fn Sandbox.run(mut s: Sandbox, spec: RunSpec) fails { Problem } {
             s.volumes.push(Volume { name: mount.source.clone(), driver: "guest" })
         }
     }
+    s.setups.push(created(id, spec))
     s.rows.push(Container {
         id, name, image: spec.image.clone(), state: "running", status: "Up just now",
-        ports: std.text.join(spec.ports.map({ port => "127.0.0.1:${port.host}->${port.container}/tcp" }), ", "),
+        ports: std.text.join(spec.ports.map({ port => "127.0.0.1:${port.host}->${port.container}${if port.container.contains("/") { "" } else { "/tcp" }}" }), ", "),
         mounts: std.text.join(volumes, ","), networks: "bridge", created: "Just now",
     })
 }
@@ -135,6 +193,21 @@ priv fn catalogue(input: Lookup) -> Vec<Found> {
     rows.filter { row => matches(row.name, input.query) }
 }
 
+priv fn two_places(value: f64) -> str { std.text.fmt_f64_fixed(value, 2) }
+
+// Waves of different lengths. The totals only ever grow, like the real ones.
+priv fn simulated_usage(id: str, i: u64, measured: u64) -> Usage {
+    let t = measured.to_f64() + i.to_f64() * 2.0
+    let wave = std.f64.sin(t * 0.35) * 0.6 + std.f64.sin(t * 1.3) * 0.3
+    let cpu = [22.4f64, 8.3, 1.6, 0.4][i % 4] * (1.0 + wave)
+    let memory = [148.0f64, 87.0, 12.0, 6.0][i % 4] * (1.0 + wave * 0.08)
+    let moved = [420.0f64, 96.0, 35.0, 12.0][i % 4] * (t + std.f64.sin(t * 0.5) * 1.6)
+    Usage {
+        id: id.clone(), cpu: "${two_places(cpu)}%", memory: "${two_places(memory)}MiB / 15.46GiB"
+        network: "${two_places(moved)}kB / ${two_places(moved * 2.3 + 40.0)}kB", disk: "${two_places(t * 9.0)}kB / ${two_places(moved * 0.4)}kB"
+    }
+}
+
 pub layer Engine.Demo: Engine {
     let sandbox: std.sync.Mutex<Sandbox> = std.sync.Mutex.new(samples())
 
@@ -158,16 +231,11 @@ pub layer Engine.Demo: Engine {
     }
 
     fn stats() -> Vec<Usage> {
-        let cpu = ["2.41%", "0.83%", "0.16%", "0.04%"]
-        let memory = ["148 MiB", "87 MiB", "12 MiB", "6 MiB"]
-        sandbox.with { s =>
+        sandbox.with { mut s =>
+            s.measured += 1
             let rows: Vec<Usage> = []
             for i in 0..s.rows.len() {
-                if s.rows[i].state == "running" {
-                    rows.push(Usage {
-                        id: s.rows[i].id.clone(), cpu: cpu[i % 4].clone(), memory: memory[i % 4].clone(),
-                    })
-                }
+                if s.rows[i].state == "running" { rows.push(simulated_usage(s.rows[i].id, i, s.measured)) }
             }
             move rows
         }
@@ -207,6 +275,15 @@ pub layer Engine.Demo: Engine {
     fn look(input: Lookup) -> Vec<Found> fails { Problem } {
         let _ = lookup_url(input)?
         catalogue(input)
+    }
+
+    fn defaults(image: str) -> Defaults fails { Problem } {
+        demo_defaults(image) ?? fail Problem { message: "The demo only knows its own images." }
+    }
+
+    fn setup(id: str) -> Setup fails { Problem } {
+        let found: Option<Setup> = sandbox.with { s => s.setup(id) }
+        found ?? fail Problem { message: "Container no longer exists." }
     }
 
     fn change(input: Change) fails { Problem } {

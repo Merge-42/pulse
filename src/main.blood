@@ -16,6 +16,7 @@ priv struct Queues {
     quick: std.sync.Channel<Order>
     slow: std.sync.Channel<Order>
     web: std.sync.Channel<Order>
+    meter: std.sync.Channel<Order>
     replies: std.sync.Channel<Reply>
     shell_orders: std.sync.Channel<Addressed>
     shell_events: std.sync.Channel<ShellEvent>
@@ -39,6 +40,9 @@ priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
         theme: if s.light { .Light } else { .Dark }
     })
     sh.every("refresh", std.time.seconds(8), .Tick)
+    // Every container gets a history, so its graphs have something to show when they open.
+    let graphs = !s.selected.is_empty() && s.tab == .Stats
+    sh.every("sample", std.time.seconds(if graphs { 3 } else { 8 }), .Sample)
     if !s.selected.is_empty() && s.tab == .Logs && s.follow {
         sh.every("follow", std.time.seconds(3), .FollowTick)
     }
@@ -46,7 +50,7 @@ priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.tab == .Terminal && s.pane_due is .Some(due) { sh.at("pane", due, .PaneTick) }
 }
 
-// The window thread owns all state. Reads, quick changes, downloads, searches and the
+// The window thread owns all state. Reads, quick changes, downloads, searches, usage and the
 // terminal each have a lane, so none of them holds up another.
 priv fn run_window(demo: bool) -> u8
     needs { Engine, Shells, std.tasks.Tasks, Bell, ui.WindowHost, ui.desktop.Host } {
@@ -55,6 +59,7 @@ priv fn run_window(demo: bool) -> u8
         quick: std.sync.Channel.unbounded()
         slow: std.sync.Channel.unbounded()
         web: std.sync.Channel.unbounded()
+        meter: std.sync.Channel.unbounded()
         replies: std.sync.Channel.unbounded()
         shell_orders: std.sync.Channel.unbounded()
         // Bounded, so a container that floods the terminal waits for the window.
@@ -66,25 +71,29 @@ priv fn run_window(demo: bool) -> u8
         let changer = fork { lane(q.quick, q.replies) }
         let carrier = fork { lane(q.slow, q.replies) }
         let searcher = fork { lane(q.web, q.replies) }
+        let gauge = fork { lane(q.meter, q.replies) }
         let terminal = fork { Shells.attend(q.shell_orders, q.shell_events) }
         code = event_loop(demo, q)
         q.reads.close()
         q.quick.close()
         q.slow.close()
         q.web.close()
+        q.meter.close()
         q.shell_orders.close()
         q.shell_events.close()
         std.tasks.Task.join_ok(move reader)
         std.tasks.Task.join_ok(move changer)
         std.tasks.Task.join_ok(move carrier)
         std.tasks.Task.join_ok(move searcher)
+        std.tasks.Task.join_ok(move gauge)
         std.tasks.Task.join_ok(move terminal)
     }
-    let Queues { reads, quick, slow, web, replies, shell_orders, shell_events } = move q
+    let Queues { reads, quick, slow, web, meter, replies, shell_orders, shell_events } = move q
     std.sync.Channel.release(move reads)
     std.sync.Channel.release(move quick)
     std.sync.Channel.release(move slow)
     std.sync.Channel.release(move web)
+    std.sync.Channel.release(move meter)
     std.sync.Channel.release(move replies)
     std.sync.Channel.release(move shell_orders)
     std.sync.Channel.release(move shell_events)
@@ -94,6 +103,7 @@ priv fn run_window(demo: bool) -> u8
 priv fn event_loop(demo: bool, q: Queues) -> u8 needs { ui.WindowHost, ui.desktop.Host } {
     let app = App { demo }
     app.refresh()
+    app.sample()
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     r.font(FACE_ICON, ICON_FONT)
@@ -124,6 +134,7 @@ priv fn event_loop(demo: bool, q: Queues) -> u8 needs { ui.WindowHost, ui.deskto
                 .Quick => { let _ = q.quick.send(move order) }
                 .Slow => { let _ = q.slow.send(move order) }
                 .Web => { let _ = q.web.send(move order) }
+                .Meter => { let _ = q.meter.send(move order) }
             }
         }
         for order in std.mem.take(mut app.shell_box) {

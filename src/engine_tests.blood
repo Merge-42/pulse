@@ -41,7 +41,7 @@ test "run refuses flags, bad ports, odd names and unsafe mounts" {
     for image in ["--privileged", "nginx && foo", "", "busybox\n"] {
         assert (try run_arguments(RunSpec { image: image.clone() })).is_err()
     }
-    for port in ["", "0", "65536", "+80", "80/tcp"] {
+    for port in ["", "0", "65536", "+80", "80/sctp", "80:80"] {
         let ports: Vec<Publish> = [Publish { host: "80", container: port.clone() }]
         assert (try run_arguments(RunSpec { image: "nginx", ports })).is_err()
     }
@@ -54,6 +54,12 @@ test "run refuses flags, bad ports, odd names and unsafe mounts" {
         assert (try run_arguments(RunSpec { image: "nginx", mounts })).is_err()
     }
     assert valid_port("65535") && valid_variable("spring.datasource.url")
+}
+
+test "ports publish on this PC only, over TCP or UDP" {
+    let ports: Vec<Publish> = [Publish { host: "8053", container: "53/udp" }, Publish { host: "8080", container: "80/tcp" }]
+    assert run_arguments(RunSpec { image: "dns", ports })?
+        == ["run", "--detach", "--publish", "127.0.0.1:8053:53/udp", "--publish", "127.0.0.1:8080:80", "dns"]
 }
 
 test "removal takes one call per item and never forces" {
@@ -97,4 +103,29 @@ test "paths join, climb and become Windows names" {
     assert base_name("C:\\my files\\a.txt") == "a.txt" && base_name("/etc/hosts") == "hosts"
     assert windows_name("a:b -> c") == "a_b -_ c"
     assert size_label(13) == "13 B" && size_label(1536) == "1.5 KB" && size_label(5_368_709_120) == "5.0 GB"
+}
+
+priv fn split(text: str) -> str {
+    match try words(text) { .Ok(all) => std.text.join(all, "|"), .Err(problem) => problem.message.clone() }
+}
+
+test "a command splits into words the way a Linux shell would" {
+    assert split("  npm  run\tdev ") == "npm|run|dev"
+    assert split("sh -c \"echo 'a b' && ls\"") == "sh|-c|echo 'a b' && ls"
+    assert split("a'b c'd \"\" é\\ ü") == "ab cd||é ü"
+    assert split("'C:\\x' \"\\d\\\"\\\\\" \\$$HOME") == "C:\\x|\\d\"\\|$$HOME"
+    assert split("").is_empty()
+    assert split("echo \"oops").contains("closing") && split("echo \\").contains("backslash")
+}
+
+test "an entrypoint is one program, and its other words lead the command" {
+    assert run_arguments(RunSpec { image: "alpine", command: "ls -l '/a b'" })? == ["run", "--detach", "alpine", "ls", "-l", "/a b"]
+    assert run_arguments(RunSpec { image: "alpine", entrypoint: "sh -c", command: "\"echo hi\" --privileged" })?
+        == ["run", "--detach", "--entrypoint", "sh", "alpine", "-c", "echo hi", "--privileged"]
+    // Empty quotes clear the image's entrypoint.
+    assert run_arguments(RunSpec { image: "alpine", entrypoint: "\"\"", command: "id" })?
+        == ["run", "--detach", "--entrypoint", "", "alpine", "id"]
+    assert run_arguments(RunSpec { image: "alpine" })? == ["run", "--detach", "alpine"]
+    assert (try run_arguments(RunSpec { image: "alpine", entrypoint: "'sh" })).is_err()
+    assert (try run_arguments(RunSpec { image: "alpine", command: "a\nb" })).is_err()
 }

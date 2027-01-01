@@ -28,13 +28,121 @@ priv fn list_heading(mut v: ui.View<Msg>, look: Look, key: str, label: str, list
     }
 }
 
-priv fn pair_rows(mut v: ui.View<Msg>, look: Look, key: str, rows: Vec<Pair>, list: List, hints: (str, str)) {
+priv const W_ORIGIN: f32 = 78.0
+
+priv fn port_note(f: Form) -> str {
+    match f.facts {
+        .Unasked => "Choose an image to see the ports it exposes."
+        .Checking => "Checking which ports the image exposes…"
+        .Known { defaults } if defaults.ports.is_empty() => "This image exposes no ports."
+        .Known { defaults } => "This image exposes ${some_of(defaults.ports)}. Published ports are open to this PC only."
+        .Unknown { reason } => "Can't tell which ports this image exposes. $reason Add any you need."
+    }
+}
+
+// Says what the image exposes, then lists what gets published and why.
+priv fn port_rows(f: Form, look: Look, mut v: ui.View<Msg>) {
+    v.text_box("ports-note", port_note(f), .Fill, .Hug, look.small)
+    if !f.ports.is_empty() {
+        v.row("ports-head", ui.Box { gap: 8.0 }) { mut v =>
+            v.text_box("left", "On localhost", .Fill, .Hug, look.small)
+            v.text_box("right", "In the container", .Fill, .Hug, look.small)
+            v.spacer("rest", .Fixed { pt: W_ORIGIN + 38.0 }, .Fixed { pt: 1.0 })
+        }
+    }
+    let exposed: Vec<str> = match f.facts { .Known { defaults } => defaults.ports.clone(), _ => [] }
+    for ix in 0..f.ports.len() {
+        let row = f.ports[ix]
+        v.row("port-$ix", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            box_field(mut v, look, "left", "8080", row.left, .Host { ix })
+            box_field(mut v, look, "right", "80", row.right, .Port { ix })
+            v.row("origin", ui.Box { w: .Fixed { pt: W_ORIGIN } }) { mut v =>
+                if exposed.contains(plain_port(row.right.value)) {
+                    ui.kit.badge(mut v, "badge", "From image", .Neutral, look.kit)
+                } else {
+                    ui.kit.badge(mut v, "badge", "Added", .Link, look.kit)
+                }
+            }
+            icon(mut v, look, "drop", CLOSE, "Remove this row", .DropRow { list: .Ports, ix })
+        }
+    }
+    let missing = f.unpublished()
+    if missing.is_empty() { return }
+    v.row("unpublished", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text_box("note", "Exposed but not published: ${some_of(missing)}", .Fill, .Hug, look.small)
+        v.button_styled("publish", "Publish", look.link, .Expose)
+        v.describe_label("Publish every port the image exposes")
+    }
+}
+
+priv fn some_of(all: Vec<str>) -> str {
+    let shown = all.clone()
+    shown.truncate(6)
+    let text = std.text.join(shown, ", ")
+    if all.len() > 6 { "$text and ${all.len() - 6} more" } else { move text }
+}
+
+priv fn variable_rows(mut v: ui.View<Msg>, look: Look, rows: Vec<Pair>) {
     for ix in 0..rows.len() {
-        v.row("$key-$ix", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            let (left, right): (Input, Input) = if list == .Ports { (.Host { ix }, .Port { ix }) } else { (.Variable { ix }, .Value { ix }) }
-            box_field(mut v, look, "left", hints.0, rows[ix].left, left)
-            box_field(mut v, look, "right", hints.1, rows[ix].right, right)
-            icon(mut v, look, "drop", CLOSE, "Remove this row", .DropRow { list, ix })
+        v.row("variable-$ix", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            box_field(mut v, look, "left", "NAME", rows[ix].left, .Variable { ix })
+            box_field(mut v, look, "right", "value", rows[ix].right, .Value { ix })
+            icon(mut v, look, "drop", CLOSE, "Remove this row", .DropRow { list: .Variables, ix })
+        }
+    }
+}
+
+priv const DEFAULT: str = "Image default"
+priv const OVERRIDDEN: str = "Overridden"
+priv const NOT_USED: str = "Not used"
+
+// One half of the start command: what was typed, what the image says, and which one counts.
+priv struct Half { typed: bool, own: str, origin: str, hint: str }
+
+priv fn half(f: Form, command: bool) -> Half {
+    let own = match f.facts {
+        .Known { defaults } => if command { quoted(defaults.command) } else { quoted(defaults.entrypoint) }
+        .Checking => "Checking…"
+        _ => "Set by the image"
+    }
+    if own.is_empty() { own = "None" }
+    let replaced = !f.entrypoint.value.trim().is_empty()
+    let typed = if command { !f.command.value.trim().is_empty() } else { replaced }
+    // As with Docker, a new entrypoint also drops the image's command.
+    let dropped = command && replaced && !typed
+    Half {
+        typed, origin: if typed { OVERRIDDEN } else if dropped { NOT_USED } else { DEFAULT }
+        hint: if dropped { "None, because the entrypoint is overridden" } else { own.clone() }, own
+    }
+}
+
+// An empty box keeps what the image says and shows it. Typing overrides it.
+priv fn half_rows(f: Form, command: bool, look: Look, mut v: ui.View<Msg>) {
+    let (key, label): (str, str) = if command { ("command", "Command") } else { ("entrypoint", "Entrypoint") }
+    let into: Input = if command { .Command } else { .Entrypoint }
+    let part = half(f, command)
+    v.row("$key-heading", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("label", label, look.small)
+        ui.kit.badge(mut v, "state", part.origin, if part.typed { .Link } else { .Neutral }, look.kit)
+        v.space()
+        if part.typed {
+            v.button_styled("reset", "Use image default", look.link, .Reset { into })
+            v.describe_label("Use the image's own $key")
+        }
+    }
+    box_field(mut v, look, key, part.hint, if command { f.command } else { f.entrypoint }, into)
+    if part.typed && f.facts is .Known { .. } {
+        v.text_box("$key-was", "Image default: ${part.own}", .Fill, .Hug, look.small)
+    }
+}
+
+priv fn start_rows(f: Form, look: Look, mut v: ui.View<Msg>) {
+    half_rows(f, false, look, mut v)
+    half_rows(f, true, look, mut v)
+    if f.starts() is .Some(all) {
+        v.row("starts", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("label", "Will run", look.small)
+            v.text_box("value", if all.is_empty() { "nothing. Enter a command." } else { quoted(all) }, .Fill, .Hug, look.mono)
         }
     }
 }
@@ -58,8 +166,9 @@ priv fn mount_rows(mut v: ui.View<Msg>, look: Look, rows: Vec<MountRow>) {
 
 priv fn run_dialog(s: App, look: Look, mut v: ui.View<Msg>) {
     ui.kit.dialog(mut v, "run", true, "Run a container", look.kit, .Back) { mut v =>
-        // The form scrolls once its rows outgrow the smallest window.
-        v.scroll("form", ui.Box { h: .Hug, max_h: 330.0, gap: 8.0, pad: ui.Insets { left: 4.0, right: 8.0, bottom: 4.0 } }) { mut v =>
+        // The form scrolls once its rows outgrow the window.
+        let room = v.height() - 190.0
+        v.scroll("form", ui.Box { h: .Hug, max_h: room, gap: 8.0, pad: ui.Insets { left: 4.0, right: 8.0, bottom: 4.0 } }) { mut v =>
             v.text("image-label", "Image", look.small)
             v.row("image-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 box_field(mut v, look, "image", "nginx:alpine", s.form.image, .Image)
@@ -67,11 +176,12 @@ priv fn run_dialog(s: App, look: Look, mut v: ui.View<Msg>) {
             }
             form_field(mut v, look, "name", "Name (optional)", "my-web", s.form.name, .Name)
             list_heading(mut v, look, "ports", "Ports", .Ports)
-            pair_rows(mut v, look, "port", s.form.ports, .Ports, ("localhost 8080", "container 80"))
+            port_rows(s.form, look, mut v)
             list_heading(mut v, look, "mounts", "Folders and volumes", .Mounts)
             mount_rows(mut v, look, s.form.mounts)
             list_heading(mut v, look, "variables", "Environment variables", .Variables)
-            pair_rows(mut v, look, "variable", s.form.variables, .Variables, ("NAME", "value"))
+            variable_rows(mut v, look, s.form.variables)
+            start_rows(s.form, look, mut v)
             ui.kit.checkbox(mut v, "restart", "Restart automatically when it stops", if s.form.restart { .Checked } else { .Unchecked }, .Restart, look.kit)
         }
         if !s.form.error.is_empty() {
@@ -80,7 +190,8 @@ priv fn run_dialog(s: App, look: Look, mut v: ui.View<Msg>) {
         }
         v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
             ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look.kit, .Back)
-            ui.kit.button(mut v, "submit", "Run container", ui.kit.ButtonStyle { kind: .Primary }, look.kit, .Submit)
+            let waiting = s.form.run_next && s.form.facts is .Checking
+            ui.kit.button(mut v, "submit", if waiting { "Checking image…" } else { "Run container" }, ui.kit.ButtonStyle { kind: .Primary }, look.kit, .Submit)
         }
     }
 }

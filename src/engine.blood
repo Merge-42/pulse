@@ -38,11 +38,15 @@ priv struct Usage {
     @std.Json(rename: "ID") id: str,
     @std.Json(rename: "CPUPerc") cpu: str,
     @std.Json(rename: "MemUsage") memory: str,
+    // Totals since the container started: received and sent, then read and written.
+    @std.Json(rename: "NetIO") network: str = "",
+    @std.Json(rename: "BlockIO") disk: str = "",
 }
 
 @derive(Copy, Eq)
 priv enum Page { Containers, Images, Volumes }
 
+// `container` is a port such as `80`, `80/tcp` or `53/udp`.
 priv struct Publish { host: str, container: str }
 
 priv struct Variable { name: str, value: str }
@@ -58,6 +62,9 @@ priv struct RunSpec {
     mounts: Vec<Mount> = [],
     // WSLC 3.0 supports two policies: `no` and `always`.
     restart: bool = false,
+    // As typed. `words` splits them. Empty keeps what the image says.
+    entrypoint: str = "",
+    command: str = "",
 }
 
 priv enum Change {
@@ -83,6 +90,8 @@ priv shareable service Engine {
     fn logs(id: str) -> str fails { Problem }
     fn files(id: str, path: str) -> Vec<Entry> fails { Problem }
     fn look(input: Lookup) -> Vec<Found> fails { Problem }
+    fn defaults(image: str) -> Defaults fails { Problem }
+    fn setup(id: str) -> Setup fails { Problem }
     fn change(input: Change) fails { Problem }
 }
 
@@ -163,6 +172,44 @@ priv fn valid_host_path(s: str) -> bool {
     true
 }
 
+// Splits a command into arguments as a Linux shell would, but expands nothing.
+priv fn words(text: str) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    // An empty pair of quotes is a word too.
+    let started = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        i += 1
+        if quote == 0 && (b == ' ' || b == '\t') {
+            if started { out.push(std.text.from_utf8_lossy(word)) }
+            word = std.bytes.Bytes.new()
+            started = false
+            continue
+        }
+        started = true
+        if b == quote {
+            quote = 0
+        } else if quote == 0 && (b == '"' || b == '\'') {
+            quote = b
+        } else if b == '\\' && quote != '\'' {
+            if i == text.len() { fail Problem { message: "The command ends with a stray backslash." } }
+            let next = text.byte(i)
+            i += 1
+            // Inside double quotes a backslash only escapes what would be special there.
+            if quote == '"' && next != '"' && next != '\\' && next != '$' && next != '`' { word.push_byte(b) }
+            word.push_byte(next)
+        } else {
+            word.push_byte(b)
+        }
+    }
+    if quote != 0 { fail Problem { message: "The command has an opening quote without a closing one." } }
+    if started { out.push(std.text.from_utf8_lossy(word)) }
+    move out
+}
+
 // Form fields always become individual arguments. WSLC is never run through a Windows shell.
 priv fn run_arguments(spec: RunSpec) -> Vec<str> fails { Problem } {
     if !valid_name(spec.image, true) {
@@ -181,11 +228,12 @@ priv fn run_arguments(spec: RunSpec) -> Vec<str> fails { Problem } {
         args.push("always")
     }
     for port in spec.ports {
-        if !valid_port(port.host) || !valid_port(port.container) {
-            fail Problem { message: "Enter both ports from 1 to 65535, or leave both blank." }
+        let inner = plain_port(port.container)
+        if !valid_port(port.host) || inner.is_empty() {
+            fail Problem { message: "Enter both ports from 1 to 65535, or leave both blank. Add /udp for a UDP port." }
         }
         args.push("--publish")
-        args.push("127.0.0.1:${port.host}:${port.container}")
+        args.push("127.0.0.1:${port.host}:$inner")
     }
     for variable in spec.variables {
         if !valid_variable(variable.name) {
@@ -207,7 +255,18 @@ priv fn run_arguments(spec: RunSpec) -> Vec<str> fails { Problem } {
         args.push("--volume")
         args.push("${mount.source}:${mount.target}${if mount.read_only { ":ro" } else { "" }}")
     }
+    if !printable(spec.entrypoint) || !printable(spec.command) {
+        fail Problem { message: "The entrypoint or command holds a control character." }
+    }
+    // WSLC takes one program as the entrypoint. The rest of its words go before the command.
+    let entrypoint = words(spec.entrypoint)?
+    if !entrypoint.is_empty() {
+        args.push("--entrypoint")
+        args.push(entrypoint[0].clone())
+    }
     args.push(spec.image.clone())
+    for i in 1..entrypoint.len() { args.push(entrypoint[i].clone()) }
+    for word in words(spec.command)? { args.push(word.clone()) }
     move args
 }
 
@@ -351,7 +410,25 @@ pub layer Engine.Live: Engine needs { std.sys.Process, std.sys.Fs } {
     }
 
     fn look(input: Lookup) -> Vec<Found> fails { Problem } {
-        found(input, fetch(input)?)?
+        found(input, curl(input.source.label(), lookup_url(input)?, [])?)?
+    }
+
+    // WSLC runs the image on this PC when there is one, and downloads it otherwise.
+    fn defaults(image: str) -> Defaults fails { Problem } {
+        if !valid_name(image, true) { fail Problem { message: "Invalid image reference." } }
+        match try wslc(["image", "inspect", image.clone()]) {
+            .Ok(raw) => image_defaults(raw)?
+            .Err(problem) => if problem.message.contains("not found") { published(image)? } else { fail problem }
+        }
+    }
+
+    fn setup(id: str) -> Setup fails { Problem } {
+        if !valid_id(id) { fail Problem { message: "Invalid container ID." } }
+        let (setup, image) = container_setup(id, wslc(["inspect", id.clone()])?)?
+        if valid_name(image, true) && (try wslc(["image", "inspect", image.clone()])) is .Ok(raw) {
+            setup.image = .Some(image_defaults(raw)?)
+        }
+        move setup
     }
 
     fn change(input: Change) fails { Problem } {

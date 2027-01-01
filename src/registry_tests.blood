@@ -52,6 +52,33 @@ test "descriptions are one short line" {
 test "search failures say what to do" {
     assert web_reason("Quay", .Code(6), "").contains("internet connection")
     assert web_reason("Docker Hub", .Code(22), "curl: (22) The requested URL returned error: 429").contains("Wait a minute")
-    assert web_reason("Docker Hub", .Code(22), "error: 404").contains("no public repository")
+    assert web_reason("Docker Hub", .Code(22), "error: 404").contains("no public image")
     assert web_reason("Docker Hub", .Code(22), "error: 500").contains("did not answer")
+}
+
+test "image names lead to the registry WSLC would use" {
+    let .Some(nginx) = place_of("nginx") else { assert false; return }
+    assert nginx.base == "https://registry-1.docker.io/v2/library/nginx" && nginx.version == "latest"
+    assert nginx.token.ends_with("&scope=repository:library/nginx:pull")
+    let .Some(hub) = place_of("docker.io/grafana/grafana:11.0") else { assert false; return }
+    assert hub.base.ends_with("/v2/grafana/grafana") && hub.version == "11.0"
+    let .Some(quay) = place_of("quay.io/prometheus/prometheus:v3") else { assert false; return }
+    assert quay.base == "https://quay.io/v2/prometheus/prometheus" && quay.version == "v3" && quay.token == ""
+    let digest = "sha256:${std.text.repeat("a", 64)}"
+    let .Some(pinned) = place_of("ghcr.io/a/b:v1@$digest") else { assert false; return }
+    assert pinned.base == "https://ghcr.io/v2/a/b" && pinned.version == digest
+    for image in ["localhost:5000/web", "corp.example/app:1", "sha256:${std.text.repeat("a", 64)}", "quay.io/../x", "nginx@sha256:1", "a:b:c", "nginx:"] {
+        assert place_of(image) is .None
+    }
+}
+
+test "an index leads to the version for this PC" {
+    let (arm, pc) = ("sha256:${std.text.repeat("a", 64)}", "sha256:${std.text.repeat("b", 64)}")
+    let raw = "{\"schemaVersion\":2,\"manifests\":[{\"digest\":\"$arm\",\"platform\":{\"architecture\":\"arm64\",\"os\":\"linux\"}},{\"digest\":\"$pc\",\"platform\":{\"architecture\":\"amd64\",\"os\":\"linux\"}}]}"
+    assert platform_digest(decoded<Manifest>(raw)?)? is .Some(found) && found == pc
+    let single = decoded<Manifest>("{\"config\":{\"digest\":\"$arm\",\"size\":1},\"layers\":[]}")?
+    assert platform_digest(single)? is .None
+    assert (try platform_digest(decoded<Manifest>("{\"manifests\":[]}")?)).is_err()
+    let config = decoded<PublishedConfig>(r#"{"architecture":"amd64","config":{"ExposedPorts":{"6379/tcp":{}},"Entrypoint":["docker-entrypoint.sh"],"Cmd":["redis-server"]},"history":[]}"#)?
+    assert config.config is .Some(found) && found.defaults().ports == ["6379"]
 }

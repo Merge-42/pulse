@@ -1,0 +1,55 @@
+namespace bloody
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn measured(network: str) -> Usage {
+    Usage { id: "web", cpu: "50.00%", memory: "1.5MiB / 2GiB", network: network.clone(), disk: "0B / 0B" }
+}
+
+test "WSLC amounts become numbers, and anything else is left out" {
+    assert quantity("99.94%") == .Some(99.94) && quantity("646B") == .Some(646.0)
+    assert quantity(" 1.5MiB ") == .Some(1572864.0) && quantity("2kB") == .Some(2000.0)
+    assert quantity("--") is .None && quantity("") is .None && quantity("5 parsecs") is .None
+    let row = records<Usage>(r#"{"BlockIO":"4.1kB / 0B","CPUPerc":"99.94%","ID":"x","MemPerc":"0.01%","MemUsage":"1.5MiB / 2GiB","Name":"n","NetIO":"646B / 12B","PIDs":1}"#)?[0].reading(7)
+    assert row.at_ns == 7 && row.memory == .Some(1572864.0) && row.limit == .Some(2147483648.0)
+    assert row.received == .Some(646.0) && row.sent == .Some(12.0) && row.read == .Some(4100.0)
+    // Older output without network and disk still reads.
+    let old = Usage { id: "x", cpu: "1%", memory: "1MiB" }.reading(0)
+    assert old.received is .None && old.cpu == .Some(1.0)
+}
+
+test "totals become rates, and a restart or a pause leaves a gap" {
+    let t = Track { id: "web" }
+    t.add(measured("1kB / 0B").reading(10 * SECOND))
+    t.add(measured("5kB / 0B").reading(12 * SECOND))
+    // Restarted: the count starts again.
+    t.add(measured("1kB / 0B").reading(14 * SECOND))
+    t.add(measured("2kB / 0B").reading(15 * SECOND))
+    // Stopped for a minute.
+    t.add(measured("9kB / 0B").reading(75 * SECOND))
+    t.add(measured("9kB / 0B").reading(78 * SECOND))
+    let rates = t.points(.Received)
+    assert rates.map({ p => p.value }) == [2000.0, 1000.0, 0.0]
+    assert rates.map({ p => p.joined }) == [false, true, false]
+    let cpu = t.points(.Cpu)
+    assert cpu.len() == 6 && !cpu[0].joined && cpu[3].joined && !cpu[4].joined
+}
+
+test "a track keeps five minutes, up to what one graph can draw" {
+    let t = Track { id: "web" }
+    for i in 0..100 { t.add(Reading { at_ns: i * 8 * SECOND }) }
+    let span = t.readings[t.readings.len() - 1].at_ns - t.readings[0].at_ns
+    assert span >= SPAN_NS && span < SPAN_NS + 9 * SECOND
+    for i in 0..400 { t.add(Reading { at_ns: 800 * SECOND + i * SECOND }) }
+    assert t.readings.len() == MAX_READINGS
+    assert t.nearest(0) == .Some(t.readings[0].at_ns)
+}
+
+test "scales are round and always cover the line" {
+    assert ceiling(0.0, .Cpu) == 10.0 && ceiling(10.0, .Cpu) == 10.0 && ceiling(99.9, .Cpu) == 100.0
+    assert ceiling(401.0, .Cpu) == 1000.0
+    assert ceiling(0.0, .Sent) == 1024.0 && ceiling(3.0e6, .Memory) == 4194304.0
+    assert scale_label(4194304.0, .Memory) == "4 MB" && scale_label(2097152.0, .Sent) == "2 MB"
+    assert amount_label(0.04, .Cpu) == "0.04%" && amount_label(1536.0, .Read) == "1.5 KB/s"
+    assert age_label(59 * SECOND) == "59 s ago" && age_label(125 * SECOND) == "2 min 5 s ago"
+}

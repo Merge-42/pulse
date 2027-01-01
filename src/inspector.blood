@@ -1,6 +1,6 @@
 namespace bloody
 
-priv const TABS: [str; 4] = ["Logs", "Terminal", "Files", "Details"]
+priv const TABS: [str; 5] = ["Logs", "Stats", "Terminal", "Files", "Details"]
 
 // A folder can hold thousands of files. The note under the list says when some are hidden.
 priv const MAX_ENTRIES: u64 = 500
@@ -14,10 +14,10 @@ priv fn inspector(s: App, look: Look, mut v: ui.View<Msg>) {
     v.col("inspector", ui.Box { h: height, style: panel }) { mut v =>
         v.row("bar", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             v.text("title", row.name, look.strong)
-            let tab: u64 = match s.tab { .Logs => 0, .Terminal => 1, .Files => 2, .Details => 3 }
+            let tab: u64 = match s.tab { .Logs => 0, .Stats => 1, .Terminal => 2, .Files => 3, .Details => 4 }
             let id = row.id.clone()
-            ui.kit.segments(mut v, "tabs", TABS, tab, 320.0, look.kit) { i =>
-                let to: Tab = match i { 0 => .Logs, 1 => .Terminal, 2 => .Files, _ => .Details }
+            ui.kit.segments(mut v, "tabs", TABS, tab, 370.0, look.kit) { i =>
+                let to: Tab = match i { 0 => .Logs, 1 => .Stats, 2 => .Terminal, 3 => .Files, _ => .Details }
                 .Select { id: id.clone(), tab: to }
             }
             v.space()
@@ -29,9 +29,10 @@ priv fn inspector(s: App, look: Look, mut v: ui.View<Msg>) {
         let running = row.state == "running"
         match s.tab {
             .Logs => logs(s, look, mut v)
+            .Stats => if running { usage(s, row.id, look, mut v) } else { stopped(row, "see what it uses", look, mut v) }
             .Terminal => if running { terminal(s, look, mut v) } else { stopped(row, "open a terminal", look, mut v) }
             .Files => if running { files(s, row.id, look, mut v) } else { stopped(row, "browse its files", look, mut v) }
-            .Details => details(row, look, mut v)
+            .Details => details(s, row, look, mut v)
         }
     }
 }
@@ -162,20 +163,58 @@ priv fn file_row(entry: Entry, id: str, folder: str, i: u64, look: Look, mut v: 
     }
 }
 
-priv fn details(row: Container, look: Look, mut v: ui.View<Msg>) {
+// One line of the Details tab. `origin` is a badge, if any.
+priv struct Fact { label: str, value: str, origin: str = "" }
+
+priv fn or_dash(text: str) -> str { if text.is_empty() { "–" } else { text.clone() } }
+
+// Compares one part of the start command with the image's own.
+priv fn start_fact(label: str, mine: Vec<str>, image: Option<Vec<str>>) -> Fact {
+    let value = or_dash(quoted(mine))
+    let .Some(own) = image else { return Fact { label: label.clone(), value } }
+    if own == mine { return Fact { label: label.clone(), value, origin: DEFAULT } }
+    Fact { label: label.clone(), value: "$value  (image: ${if own.is_empty() { "none" } else { quoted(own) }})", origin: OVERRIDDEN }
+}
+
+// How the container was created, and where that differs from its image.
+priv fn setup_facts(s: App) -> Vec<Fact> {
+    let .Some(setup) = s.setup else {
+        return [Fact { label: "Entrypoint", value: if s.setup_error.is_empty() { "Loading…" } else { s.setup_error.clone() } }]
+    }
+    let (entrypoint, command): (Option<Vec<str>>, Option<Vec<str>>) = match setup.image {
+        .Some(image) => (.Some(image.entrypoint.clone()), .Some(image.command.clone()))
+        .None => (.None, .None)
+    }
+    let facts: Vec<Fact> = [start_fact("Entrypoint", setup.entrypoint, entrypoint), start_fact("Command", setup.command, command)]
+    if setup.image is .Some(image) {
+        let missing = image.ports.filter { port => !setup.ports.contains(port) }
+        let value = if image.ports.is_empty() { "None" } else if missing.is_empty() { "${some_of(image.ports)}, all published" } else { "${some_of(image.ports)}, not published: ${some_of(missing)}" }
+        facts.push(Fact { label: "Image exposes", value })
+    }
+    move facts
+}
+
+priv fn details(s: App, row: Container, look: Look, mut v: ui.View<Msg>) {
     let health = if row.health.is_empty() { "" } else { " · ${row.health}" }
     let ports = if row.state != "running" || row.ports.is_empty() { "–" } else { row.ports.clone() }
     let volumes = row.volumes()
-    let facts = [
-        ("Image", row.image.clone()), ("Status", "${row.status}$health"), ("Created", row.created.clone()),
-        ("Network", row.networks.clone()), ("Ports", move ports),
-        ("Volumes", if volumes.is_empty() { "–" } else { std.text.join(volumes, ", ") }), ("Container ID", row.id.clone()),
-    ]
+    let facts: Vec<Fact> = [Fact { label: "Image", value: row.image.clone() }]
+    facts.append_move(setup_facts(s))
+    facts.append_move([
+        Fact { label: "Ports", value: move ports }, Fact { label: "Status", value: "${row.status}$health" }
+        Fact { label: "Created", value: row.created.clone() }, Fact { label: "Network", value: row.networks.clone() }
+        Fact { label: "Volumes", value: or_dash(std.text.join(volumes, ", ")) }, Fact { label: "Container ID", value: row.id.clone() }
+    ])
     v.scroll("facts", ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 12.0 }, gap: 8.0 }) { mut v =>
         for i in 0..facts.len() {
             v.row_ix(i, ui.Box { gap: 12.0 }) { mut v =>
-                cell(mut v, "label", facts[i].0, 110.0, look.muted)
-                v.text_box("value", facts[i].1, .Fill, .Hug, look.body)
+                cell(mut v, "label", facts[i].label, 110.0, look.muted)
+                if !facts[i].origin.is_empty() {
+                    v.row("origin", ui.Box { w: .Fixed { pt: 84.0 } }) { mut v =>
+                        ui.kit.badge(mut v, "badge", facts[i].origin, if facts[i].origin == OVERRIDDEN { .Link } else { .Neutral }, look.kit)
+                    }
+                }
+                v.text_box("value", facts[i].value, .Fill, .Hug, look.body)
             }
         }
     }

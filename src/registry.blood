@@ -164,18 +164,17 @@ priv fn web_reason(site: str, status: std.sys.Exit, stderr: str) -> str {
         .Code(28) => "$site took too long to answer. Try again."
         .Code(35 | 60) => "Windows could not verify a secure connection to $site."
         .Code(22) if stderr.contains("429") => "$site is limiting searches from your network. Wait a minute and try again."
-        .Code(22) if (stderr.contains("404") || stderr.contains("401")) => "$site has no public repository by that name."
+        .Code(22) if (stderr.contains("404") || stderr.contains("401")) => "$site has no public image by that name."
         _ => "$site did not answer. Try again in a moment."
     }
 }
 
 // Windows includes curl, which brings Windows' own TLS and certificates. Blood's TLS is not
 // audited yet. `--disable` ignores a personal curl config, and must come first.
-priv fn fetch(input: Lookup) -> str needs { std.sys.Process } fails { Problem } {
-    let url = lookup_url(input)?
-    let site = input.source.label()
+priv fn curl(site: str, url: str, extra: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
     let cmd = std.sys.command("curl.exe")
-    cmd.args = ["--disable", "--silent", "--show-error", "--fail", "--proto", "=https", "--max-time", "15", "--url", move url]
+    cmd.args = ["--disable", "--silent", "--show-error", "--fail", "--proto", "=https", "--max-time", "15", "--url", url.clone()]
+    for arg in extra { cmd.args.push(arg.clone()) }
     std.sys.timeout(mut cmd, 20 * 1_000_000_000)
     let out = std.sys.run_bytes(cmd, 4 * 1024 * 1024) ?? fail Problem {
         message: "Cannot launch curl.exe, which comes with Windows 10 and 11.",
@@ -184,4 +183,94 @@ priv fn fetch(input: Lookup) -> str needs { std.sys.Process } fails { Problem } 
         fail Problem { message: web_reason(site, out.status, std.text.from_utf8_lossy(out.stderr)) }
     }
     std.text.from_utf8_lossy(out.stdout)
+}
+
+// A registry answers in steps: an index lists one manifest per platform, a manifest names the
+// image's configuration, and the configuration holds its entrypoint and ports.
+priv struct Place { site: str, base: str, token: str = "", version: str }
+
+@derive(std.Json)
+priv struct Platform { architecture: str = "", os: str = "" }
+
+@derive(std.Json)
+priv struct Blob { digest: str, platform: Option<Platform> = .None }
+
+@derive(std.Json)
+priv struct Manifest { config: Option<Blob> = .None, manifests: Option<Vec<Blob>> = .None }
+
+@derive(std.Json)
+priv struct Pass { token: str }
+
+@derive(std.Json)
+priv struct PublishedConfig { config: Option<ImageConfig> = .None }
+
+priv const MANIFESTS: str = "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+priv fn valid_digest(digest: str) -> bool { digest.starts_with("sha256:") && valid_id(digest[7..]) }
+
+// Where WSLC would download `image` from, if that is a registry Bloody can ask without signing in.
+priv fn place_of(image: str) -> Option<Place> {
+    // An image ID means something on this PC only.
+    if valid_digest(image) { return .None }
+    let (name, version): (str, str) = (image.clone(), "latest")
+    let pinned = image.split("@")
+    if pinned.len() == 2 {
+        if !valid_digest(pinned[1]) { return .None }
+        name = pinned[0].clone()
+        version = pinned[1].clone()
+    }
+    let parts = name.split("/")
+    let tail = parts[parts.len() - 1].split(":")
+    if tail.len() == 2 {
+        if pinned.len() == 1 { version = tail[1].clone() }
+        name = name[..name.len() - tail[1].len() - 1].clone()
+    }
+    let first = parts[0]
+    let named = parts.len() > 1 && (first.contains(".") || first.contains(":") || first == "localhost")
+    let repo = if named { name[first.len() + 1..].clone() } else { name.clone() }
+    if !valid_repo(repo) || (pinned.len() == 1 && !valid_name(version, false)) { return .None }
+    match if named { first.clone() } else { "docker.io" } {
+        "docker.io" => {
+            let path = if repo.contains("/") { repo } else { "library/$repo" }
+            .Some(Place {
+                site: "Docker Hub", base: "https://registry-1.docker.io/v2/$path", version
+                token: "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$path:pull"
+            })
+        }
+        "ghcr.io" => .Some(Place { site: "GitHub", base: "https://ghcr.io/v2/$repo", version, token: "https://ghcr.io/token?scope=repository:$repo:pull" })
+        "quay.io" => .Some(Place { site: "Quay", base: "https://quay.io/v2/$repo", version })
+        "mcr.microsoft.com" => .Some(Place { site: "Microsoft", base: "https://mcr.microsoft.com/v2/$repo", version })
+        _ => .None
+    }
+}
+
+// The manifest for this PC in an index, or nothing when this is that manifest already.
+priv fn platform_digest(manifest: Manifest) -> Option<str> fails { Problem } {
+    let .Some(all) = manifest.manifests else { return .None }
+    for one in all {
+        if one.platform is .Some(p) && p.os == "linux" && p.architecture == "amd64" && valid_digest(one.digest) { return .Some(one.digest.clone()) }
+    }
+    fail Problem { message: "This image has no version for x86-64 Linux." }
+}
+
+// Reads an image's defaults without downloading it.
+priv fn published(image: str) -> Defaults needs { std.sys.Process } fails { Problem } {
+    let .Some(place) = place_of(image) else {
+        fail Problem { message: "It isn't on this PC, and Bloody can't ask its registry." }
+    }
+    let extra: Vec<str> = ["--header", MANIFESTS, "--location", "--proto-redir", "=https", "--max-redirs", "3"]
+    if !place.token.is_empty() {
+        let pass = decoded<Pass>(curl(place.site, place.token, [])?)?
+        if !printable(pass.token) { fail Problem { message: "${place.site} sent an answer Bloody can't read." } }
+        extra.push("--header")
+        extra.push("Authorization: Bearer ${pass.token}")
+    }
+    let manifest = decoded<Manifest>(curl(place.site, "${place.base}/manifests/${place.version}", extra)?)?
+    if platform_digest(manifest)? is .Some(digest) {
+        manifest = decoded<Manifest>(curl(place.site, "${place.base}/manifests/$digest", extra)?)?
+    }
+    let .Some(config) = manifest.config else { fail Problem { message: "This image's format is too old to read." } }
+    if !valid_digest(config.digest) { fail Problem { message: "${place.site} sent an answer Bloody can't read." } }
+    let answer = decoded<PublishedConfig>(curl(place.site, "${place.base}/blobs/${config.digest}", extra)?)?
+    match answer.config { .Some(found) => found.defaults(), .None => Defaults {} }
 }
