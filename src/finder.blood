@@ -1,0 +1,143 @@
+namespace bloody
+
+// The image picker. It opens over the run form and fills its Image box.
+priv struct Finder {
+    source: Source = .Local
+    // Empty while choosing a repository, then the one whose tags are listed.
+    repo: str = ""
+    query: ui.TextField = ui.TextField {}
+    rows: Vec<Found> = []
+    ready: bool = true
+    error: str = ""
+    // The search to return to from a list of tags.
+    past_query: str = ""
+    past_rows: Vec<Found> = []
+    // Counts edits, so a search starts only once typing pauses.
+    edits: u64 = 0
+    // One search runs at a time. A newer one waits for its answer.
+    looking: bool = false
+}
+
+pub fn Finder.lookup(f: Finder) -> Lookup {
+    Lookup { source: f.source, repo: f.repo.clone(), query: f.query.value.trim() }
+}
+
+// Registries answer one letter with noise, and nothing with everything.
+pub fn Finder.too_short(f: Finder) -> bool {
+    f.source != .Local && f.repo.is_empty() && f.query.value.trim().len() < 2
+}
+
+pub fn Finder.clear(mut f: Finder) {
+    f.rows = []
+    f.error = ""
+    f.ready = f.source == .Local || f.too_short()
+    f.edits += 1
+}
+
+pub fn Finder.look_in(mut f: Finder, source: Source) {
+    f.source = source
+    f.repo = ""
+    f.clear()
+}
+
+pub fn Finder.open_repo(mut f: Finder, repo: str) {
+    f.past_query = f.query.value.clone()
+    f.past_rows = std.mem.take(mut f.rows)
+    f.repo = repo.clone()
+    f.query.set("")
+    f.clear()
+}
+
+pub fn Finder.leave_repo(mut f: Finder) {
+    f.repo = ""
+    f.query.set(f.past_query)
+    f.clear()
+    f.rows = std.mem.take(mut f.past_rows)
+    f.ready = true
+}
+
+// What the picker offers now. Untagged images stay on the Images page.
+pub fn App.choices(s: App) -> Vec<Found> {
+    if s.finder.source != .Local { return if s.finder.ready { s.finder.rows.clone() } else { [] } }
+    let query = s.finder.query.value.trim()
+    s.images
+        .filter({ image => image.reference() != image.id && matches(image.reference(), query) })
+        .map({ image => Found { name: image.reference(), detail: "Created ${image.created}", note: image.size.clone() } })
+}
+
+priv const FIND_ID: ui.Id = ui.key("root").child("find").child("center").child("middle").child("panel").child("query")
+
+priv fn find_dialog(s: App, look: Look, mut v: ui.View<Msg>) {
+    let f = s.finder
+    let tags = !f.repo.is_empty()
+    let title = if tags { "Choose a version of ${f.repo}" } else { "Choose an image" }
+    ui.kit.dialog(mut v, "find", true, title, look.kit, .Back) { mut v =>
+        if !tags {
+            let sources: [Source; 3] = [.Local, .Hub, .Quay]
+            let choice: u64 = match f.source { .Local => 0, .Hub => 1, .Quay => 2 }
+            ui.kit.segments(mut v, "sources", sources.map { one => one.label() }, choice, 378.0, look.kit) { i =>
+                .LookIn { source: sources[i] }
+            }
+        }
+        let hint = if tags { "Filter tags, such as alpine" } else if f.source == .Local { "Filter images" } else { "Search ${f.source.label()}" }
+        box_field(mut v, look, "query", hint, f.query, .Find)
+        // Two keys, so each list keeps its own scroll position.
+        v.scroll(if tags { "versions" } else { "found" }, ui.Box { h: .Fixed { pt: 270.0 } }) { mut v => found_rows(s, look, mut v) }
+        v.row("buttons", ui.Box { justify: .End }) { mut v =>
+            ui.kit.button(mut v, "back", "Back", ui.kit.ButtonStyle {}, look.kit, .Back)
+        }
+    }
+}
+
+priv fn found_rows(s: App, look: Look, mut v: ui.View<Msg>) {
+    let f = s.finder
+    let site = f.source.label()
+    let rows = s.choices()
+    let query = f.query.value.trim()
+    if rows.is_empty() {
+        let note = if f.source == .Local {
+            if !s.images_loaded {
+                if s.error.is_empty() { "Loading images…" } else { s.error.clone() }
+            } else if query.is_empty() {
+                "There are no images on this PC yet."
+            } else {
+                "No image on this PC matches."
+            }
+        } else if f.too_short() {
+            "Type a name such as postgres. $site receives what you type here."
+        } else if !f.ready {
+            if f.repo.is_empty() { "Searching $site…" } else { "Loading versions…" }
+        } else if !f.error.is_empty() {
+            f.error.clone()
+        } else {
+            "No matches on $site."
+        }
+        v.col("note", ui.Box { gap: 6.0, pad: ui.Insets.xy(4.0, 6.0) }) { mut v =>
+            v.text_box("text", note, .Fill, .Hug, look.muted)
+            if f.source == .Local && s.images_loaded {
+                v.button_styled("online", "Search Docker Hub", look.link, .LookIn { source: .Hub })
+            }
+        }
+        return
+    }
+    for i in 0..rows.len() { found_row(rows[i], i, look, mut v) }
+}
+
+priv fn found_row(row: Found, i: u64, look: Look, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style {
+        bg: .Some(look.c.surface), hover_bg: .Some(ui.Color.over_srgb(look.c.surface, look.c.text, 0.07))
+        pad: ui.Insets.xy(8.0, 6.0), radius: 6.0
+    })
+    v.row_ix(i, ui.Box { style }) { mut v =>
+        v.on_click(.Take { name: row.name.clone() })
+        v.describe_label("Choose ${row.name}")
+        v.col("about", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text_box("name", row.name, .Fill, .Hug, look.strong)
+                if row.official { ui.kit.badge(mut v, "official", "Official", .Ok, look.kit) }
+                v.text("note", row.note, look.small)
+            }
+            if !row.detail.is_empty() { v.text_box("detail", row.detail, .Fill, .Hug, look.small) }
+        }
+    }
+}

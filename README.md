@@ -2,7 +2,7 @@
 
 # Bloody
 
-A small native Windows app for [WSL containers](https://learn.microsoft.com/en-us/windows/wsl/wsl-container), written entirely in [Blood](https://github.com/anomalyco/blood/tree/dev). It is one 4 MB `bloody.exe` that draws its own window with Direct3D 12 and DirectWrite and talks directly to `wslc.exe`. There is no browser, web server, Docker daemon or Linux process behind it.
+A small native Windows app for [WSL containers](https://learn.microsoft.com/en-us/windows/wsl/wsl-container), written entirely in [Blood](https://github.com/anomalyco/blood/tree/dev). It is one 4 MB `bloody.exe` that draws its own window with Direct3D 12 and DirectWrite and talks directly to `wslc.exe`. Image searches use the `curl.exe` that comes with Windows. There is no browser, web server, Docker daemon or Linux process behind it.
 
 ![Bloody in demo mode, showing the containers table and a terminal inside one of them](docs/demo.png)
 
@@ -32,15 +32,15 @@ The amber **Demo** badge means all data lives in memory. Try the following.
 2. Click the terminal icon on `storefront` and type `ls`. The arrows in the panel's corner make it fill the window.
 3. Choose **Files** and open `app`. Each file has a save button, and **Add files** copies the other way.
 4. Choose **Logs** and filter for `cart`. Click **Following** to pause. The copy button copies the visible lines.
-5. Choose **Run container** and add a port, a folder or an environment variable with the **Add** links.
+5. Choose **Run container**, then **Choose** beside the image box. Pick an image from **This PC**, or search **Docker Hub** for `nginx` and pick a version. Add a port, a folder or an environment variable with the **Add** links.
 6. Open **Images** and **Volumes**. Anything in use has no bin. **Remove 2 unused** lists exactly what it will delete before it does.
 
 | Key | Action |
 | --- | --- |
 | **/** | Search |
 | **R** | Refresh |
-| **Enter** | Submit the run form |
-| **Esc** | Close the dialog, then the panel |
+| **Enter** | Submit the run form, or take the first match in the image picker |
+| **Esc** | Go back or close the dialog, then the panel |
 | **Ctrl+V**, **Ctrl+C** | In the terminal: paste, and copy when text is selected |
 
 The terminal takes every key while it has the focus, including **Esc**. Close the panel with its **×**.
@@ -67,6 +67,8 @@ To try a web server, choose **Run container** and enter `nginx:alpine`, name `bl
 - Environment values are visible to anyone who can run `wslc inspect`, as with Docker.
 - Use the [WSLC CLI](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers) for commands, networks, limits and registries.
 
+**Choose** in the run form finds an image. **This PC** lists the images you already have. **Docker Hub** and **Quay** search those registries and then list up to 50 versions, and picking one fills the image box. Official Docker Hub images come first and carry a badge; anyone can publish the rest, so check the publisher. Only what you type under **Docker Hub** or **Quay** is sent to that registry. Other registries, such as `ghcr.io`, have no public search, so type the full reference in the image box. Searches cover public images only.
+
 **Terminal** opens `bash` if the image has it, otherwise `sh`. Switching tabs keeps the shell. Closing the panel or picking another container ends it and whatever runs in it. Start a program with `nohup` to leave it running.
 
 **Files** lists a running container with its own `ls`, so an image without one can't be browsed. Saving follows Linux links. Windows can't create links, so saving a folder that contains one fails. Save its files instead.
@@ -82,8 +84,9 @@ Row actions, search and clickable ports come from [Docker Desktop](https://docs.
 | [src/engine.blood](src/engine.blood) | The `Engine` service and its live layer, which checks every argument and runs `wslc.exe`. |
 | [src/demo.blood](src/demo.blood) | The same service in memory. |
 | [src/files.blood](src/files.blood) | Reads `ls` output and handles paths. |
+| [src/registry.blood](src/registry.blood) | Searches Docker Hub and Quay, and checks every name they return. |
 | [src/shells.blood](src/shells.blood) | The `Shells` service: a live layer on a Windows pseudoconsole and a demo layer. |
-| [src/app.blood](src/app.blood), [src/form.blood](src/form.blood) | State, messages and `update`. They perform no I/O and queue jobs instead. |
+| [src/app.blood](src/app.blood), [src/form.blood](src/form.blood), [src/finder.blood](src/finder.blood) | State, messages and `update`. They perform no I/O and queue jobs instead. |
 | [src/pane.blood](src/pane.blood) | Connects keys and mouse to Blood's `ui.terminal`. |
 | [src/window.blood](src/window.blood), [src/inspector.blood](src/inspector.blood), [src/dialogs.blood](src/dialogs.blood) | `view`, which turns the state into widgets. |
 | [src/main.blood](src/main.blood) | Opens the window, runs the worker lanes, and opens links and file dialogs. |
@@ -92,10 +95,12 @@ Row actions, search and clickable ports come from [Docker Desktop](https://docs.
 One loop ties these together.
 
 1. A click becomes a `Msg`. `update` changes the state and may queue a `Job`.
-2. A worker lane runs the job through `Engine`. Reads, quick changes, and downloads or copies have separate lanes, so you can stop a container while a large image arrives. The terminal has its own.
+2. A worker lane runs the job through `Engine`. Reads, quick changes, registry searches, and downloads or copies have separate lanes, so you can stop a container while a large image arrives. The terminal has its own.
 3. The reply returns as another `Msg` and `view` draws the new state.
 
 Workers wake the window with `blood_ui_post_event`, the one `ui` call that is safe from any thread, so the window sleeps between events. Blood's own [terminal app](https://github.com/anomalyco/blood/tree/dev/apps/bterm) uses the same pattern.
+
+Blood has its own HTTP client, but its documentation says its TLS is unaudited and not for production. `src/registry.blood` therefore calls `curl.exe`, which uses Windows' TLS and certificates, the same way the engine calls `wslc.exe`.
 
 Two safety rules are worth knowing before you change the terminal. Ending `wslc exec` leaves its shell running in the container, so `src/shells.blood` marks each shell and hangs it up on close. And a program's output may draw on the screen but never set your clipboard or open a link, so `src/pane.blood` ignores those requests unless you made them.
 
@@ -117,7 +122,8 @@ Blood only trusts C headers that sit beside its compiler. [tools/toolchain](tool
 ## Troubleshooting
 
 - **WSLC unavailable**: Run `wslc version` in a Windows terminal. See [Microsoft's setup instructions](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers).
-- **Defender quarantines `bloody.exe`**: During development, Defender flagged one build as `Trojan:Win32/Bearfoos.B!ml`. The `!ml` ending marks a guess by its machine-learning model, which new unsigned programs can trigger. If you built it yourself and trust the source, [report it to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) or sign the executable. Don't turn Defender off.
+- **Defender quarantines `bloody.exe`**: During development, Defender blocked some builds, including one of 0.5.0, as `Trojan:Win32/Bearfoos.B!ml`. The `!ml` ending marks a guess by its machine-learning model, which new unsigned programs can trigger. If you built it yourself and trust the source, [report it to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) or sign the executable. Don't turn Defender off.
 - **The build can't replace `bloody.exe`**: Close Bloody first. Windows locks a running executable.
+- **Image search fails**: Searches need `curl.exe` and direct HTTPS access to `hub.docker.com` or `quay.io`. Behind a proxy, set `HTTPS_PROXY`. You can always type the image name instead.
 - **A command takes a while**: Pulls and copies can take up to 15 minutes and other commands 45 seconds. After a timeout, refresh to check the container before retrying.
 - **A new Blood release**: Blood is pre-alpha and its Windows support is experimental. The package pins 0.0.30 and locks its dependencies, so upgrade on purpose.

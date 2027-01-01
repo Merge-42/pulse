@@ -60,7 +60,11 @@ priv fn run_dialog(s: App, look: Look, mut v: ui.View<Msg>) {
     ui.kit.dialog(mut v, "run", true, "Run a container", look.kit, .Back) { mut v =>
         // The form scrolls once its rows outgrow the smallest window.
         v.scroll("form", ui.Box { h: .Hug, max_h: 330.0, gap: 8.0, pad: ui.Insets { left: 4.0, right: 8.0, bottom: 4.0 } }) { mut v =>
-            form_field(mut v, look, "image", "Image", "nginx:alpine", s.form.image, .Image)
+            v.text("image-label", "Image", look.small)
+            v.row("image-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                box_field(mut v, look, "image", "nginx:alpine", s.form.image, .Image)
+                ui.kit.button(mut v, "choose", "Choose", ui.kit.ButtonStyle {}, look.kit, .Find)
+            }
             form_field(mut v, look, "name", "Name (optional)", "my-web", s.form.name, .Name)
             list_heading(mut v, look, "ports", "Ports", .Ports)
             pair_rows(mut v, look, "port", s.form.ports, .Ports, ("localhost 8080", "container 80"))

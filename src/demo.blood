@@ -118,6 +118,23 @@ priv fn Sandbox.simulate(mut s: Sandbox, input: Change) fails { Problem } {
 priv const DEMO_ROOT: str = "drwxr-xr-x 1 root root 4096 Dec 5 10:15 app\ndrwxr-xr-x 1 root root 4096 Dec 5 10:15 etc\nlrwxrwxrwx 1 root root 7 Dec 5 10:15 bin -> usr/bin\n-rw-r--r-- 1 root root 312 Dec 5 10:15 entrypoint.sh\n"
 priv const DEMO_APP: str = "drwxr-xr-x 1 root root 4096 Dec 5 10:15 public\ndrwxr-xr-x 1 root root 4096 Dec 5 10:15 src\n-rw-r--r-- 1 root root 418 Dec 5 10:15 Dockerfile\n-rw-r--r-- 1 root root 1184 Dec 5 10:15 package.json\n-rw-r--r-- 1 root root 263718 Dec 5 10:15 package-lock.json\n"
 
+// The demo never goes online. Any repository offers the same few tags.
+priv fn catalogue(input: Lookup) -> Vec<Found> {
+    let rows: Vec<Found> = if !input.repo.is_empty() {
+        [Found { name: "latest", detail: "2026-12-19", note: "61 MB" }, Found { name: "alpine", detail: "2026-12-09", note: "37 MB" }, Found { name: "1.30", detail: "2026-11-30", note: "61 MB" }]
+    } else if input.source == .Quay {
+        [Found { name: "prometheus/prometheus", detail: "The Prometheus monitoring system" }, Found { name: "keycloak/keycloak", detail: "Open source identity and access management" }]
+    } else {
+        [
+            Found { name: "nginx", detail: "Official build of Nginx.", note: "13B pulls", official: true },
+            Found { name: "postgres", detail: "An object-relational database system.", note: "10B pulls", official: true },
+            Found { name: "redis", detail: "A fast data platform for caching.", note: "12B pulls", official: true },
+            Found { name: "nginx/nginx-ingress", detail: "Ingress controllers for Kubernetes", note: "1.0B pulls" },
+        ]
+    }
+    rows.filter { row => matches(row.name, input.query) }
+}
+
 pub layer Engine.Demo: Engine {
     let sandbox: std.sync.Mutex<Sandbox> = std.sync.Mutex.new(samples())
 
@@ -185,6 +202,11 @@ pub layer Engine.Demo: Engine {
             "/entrypoint.sh" => fail Problem { message: "ls: /entrypoint.sh/: Not a directory" }
             _ => []
         }
+    }
+
+    fn look(input: Lookup) -> Vec<Found> fails { Problem } {
+        let _ = lookup_url(input)?
+        catalogue(input)
     }
 
     fn change(input: Change) fails { Problem } {

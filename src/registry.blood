@@ -1,0 +1,187 @@
+namespace bloody
+
+// Where the image picker looks. Docker Hub and Quay are registries with a public search.
+@derive(Copy, Eq)
+priv enum Source { Local, Hub, Quay }
+
+// An empty `repo` searches for repositories. Otherwise `query` filters the tags of `repo`.
+@derive(Eq)
+priv struct Lookup { source: Source, repo: str = "", query: str = "" }
+
+// A local image, a repository or a tag.
+priv struct Found { name: str, detail: str = "", note: str = "", official: bool = false }
+
+@derive(std.Json)
+priv struct HubRepo {
+    repo_name: str,
+    short_description: Option<str> = .None,
+    pull_count: u64 = 0,
+    is_official: bool = false,
+}
+
+@derive(std.Json)
+priv struct HubRepos { results: Vec<HubRepo> }
+
+@derive(std.Json)
+priv struct HubTag { name: str, full_size: Option<u64> = .None, last_updated: Option<str> = .None }
+
+@derive(std.Json)
+priv struct HubTags { results: Vec<HubTag> }
+
+@derive(std.Json)
+priv struct QuayOwner { name: str }
+
+@derive(std.Json)
+priv struct QuayRepo { name: str, @std.Json(rename: "namespace") owner: QuayOwner, description: Option<str> = .None }
+
+@derive(std.Json)
+priv struct QuayRepos { results: Vec<QuayRepo> }
+
+@derive(std.Json)
+priv struct QuayTag { name: str, size: Option<u64> = .None, last_modified: Option<str> = .None }
+
+@derive(std.Json)
+priv struct QuayTags { tags: Vec<QuayTag> }
+
+pub fn Source.label(source: Source) -> str {
+    match source { .Local => "This PC", .Hub => "Docker Hub", .Quay => "Quay" }
+}
+
+priv fn online_reference(source: Source, repo: str, tag: str) -> str {
+    if source == .Quay { "quay.io/$repo:$tag" } else { "$repo:$tag" }
+}
+
+// Each part must be a plain name, so a repository can't reach another address on the site.
+priv fn valid_repo(repo: str) -> bool {
+    repo.split("/").all { part => valid_name(part, false) }
+}
+
+priv fn encoded(text: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, text, .Component)
+    move out
+}
+
+priv fn lookup_url(input: Lookup) -> str fails { Problem } {
+    let query = encoded(input.query)
+    if !input.repo.is_empty() && !valid_repo(input.repo) { fail Problem { message: "Choose a repository first." } }
+    match input.source {
+        .Local => fail Problem { message: "Images on this PC need no search." }
+        .Hub if input.repo.is_empty() => "https://hub.docker.com/v2/search/repositories/?page_size=25&query=$query"
+        .Hub => {
+            // Docker Hub keeps its official images under `library`.
+            let path = if input.repo.contains("/") { input.repo.clone() } else { "library/${input.repo}" }
+            "https://hub.docker.com/v2/repositories/$path/tags?page_size=100&name=$query"
+        }
+        .Quay if input.repo.is_empty() => "https://quay.io/api/v1/find/repositories?query=$query"
+        .Quay => {
+            let filter = if query.is_empty() { "" } else { "&filter_tag_name=like:$query" }
+            "https://quay.io/api/v1/repository/${input.repo}/tag/?onlyActiveTags=true&limit=100$filter"
+        }
+    }
+}
+
+// The first plain line of a description, which on Quay is often a whole Markdown page.
+priv fn summary(text: str) -> str {
+    for line in text.lines() {
+        let plain = line.trim()
+        while plain.starts_with("#") { plain = plain[1..].trim() }
+        if plain.is_empty() || !printable(plain) || plain.contains("<") || !starts_plainly(plain) { continue }
+        if plain.len() <= 110 { return move plain }
+        return "${plain[..plain.floor_char_boundary(110)].trim_end()}…"
+    }
+    ""
+}
+
+// Markdown for links, pictures, rules and tables start with one of these.
+priv fn starts_plainly(line: str) -> bool {
+    for mark in ["[", "!", "-", "=", "|", "`", ">"] {
+        if line.starts_with(mark) { return false }
+    }
+    true
+}
+
+priv fn short_count(n: u64) -> str {
+    let (unit, scale): (str, u64) = if n < 1_000 { return "$n" }
+        else if n < 1_000_000 { ("K", 1_000) }
+        else if n < 1_000_000_000 { ("M", 1_000_000) }
+        else { ("B", 1_000_000_000) }
+    let tenths = n * 10 / scale
+    if tenths >= 100 { "${tenths / 10}$unit" } else { "${tenths / 10}.${tenths % 10}$unit" }
+}
+
+// Docker Hub sends 2026-12-24T07:51:03Z and Quay sends Fri, 01 Jan 2027 09:05:58 -0000.
+priv fn day_of(stamp: str) -> str {
+    if !printable(stamp) { return "" }
+    if stamp.len() >= 10 && stamp.byte(4) == '-' { return stamp.split("T")[0].clone() }
+    let words = stamp.split(" ")
+    if words.len() >= 4 { "${words[1]} ${words[2]} ${words[3]}" } else { "" }
+}
+
+priv fn decoded<T: std.Json>(raw: str) -> T fails { Problem } {
+    std.json.decode<T>(raw) ?? fail Problem { message: "The registry sent an answer Bloody can't read." }
+}
+
+priv fn tag_row(name: str, size: Option<u64>, changed: Option<str>) -> Found {
+    let bytes = size ?? 0
+    Found { name: name.clone(), detail: day_of(changed ?? ""), note: if bytes == 0 { "" } else { size_label(bytes) } }
+}
+
+// Registries list the newest tag first, which buries `alpine` under `stable-alpine3.24-perl`.
+// While filtering, the shortest name is the closest match.
+priv fn best_tags(move rows: Vec<Found>, query: str) -> Vec<Found> {
+    if !query.is_empty() { rows.sort_by { a, b => a.name.len().cmp(b.name.len()) } }
+    rows.truncate(50)
+    move rows
+}
+
+// The names come from the internet, so drop any that could not be an image reference.
+priv fn found(input: Lookup, raw: str) -> Vec<Found> fails { Problem } {
+    let tags = !input.repo.is_empty()
+    let rows: Vec<Found> = match input.source {
+        .Local => []
+        .Hub if tags => decoded<HubTags>(raw)?.results.map { tag => tag_row(tag.name, tag.full_size, tag.last_updated) }
+        .Hub => decoded<HubRepos>(raw)?.results.map { repo => Found {
+            name: repo.repo_name.clone(), detail: summary(repo.short_description ?? "")
+            note: "${short_count(repo.pull_count)} pulls", official: repo.is_official
+        } }
+        .Quay if tags => decoded<QuayTags>(raw)?.tags.map { tag => tag_row(tag.name, tag.size, tag.last_modified) }
+        .Quay => decoded<QuayRepos>(raw)?.results.map { repo => Found {
+            name: "${repo.owner.name}/${repo.name}", detail: summary(repo.description ?? "")
+        } }
+    }
+    if tags { return best_tags(rows.filter { row => valid_name(row.name, false) }, input.query) }
+    // A lookalike can outrank the image it copies, so official ones go first.
+    let safe = rows.filter { row => valid_repo(row.name) }
+    let (first, rest) = (safe.filter { row => row.official }, safe.filter { row => !row.official })
+    first.append_move(move rest)
+    move first
+}
+
+priv fn web_reason(site: str, status: std.sys.Exit, stderr: str) -> str {
+    match status {
+        .Code(5 | 6 | 7) => "Can't reach $site. Check your internet connection."
+        .Code(28) => "$site took too long to answer. Try again."
+        .Code(35 | 60) => "Windows could not verify a secure connection to $site."
+        .Code(22) if stderr.contains("429") => "$site is limiting searches from your network. Wait a minute and try again."
+        .Code(22) if (stderr.contains("404") || stderr.contains("401")) => "$site has no public repository by that name."
+        _ => "$site did not answer. Try again in a moment."
+    }
+}
+
+// Windows includes curl, which brings Windows' own TLS and certificates. Blood's TLS is not
+// audited yet. `--disable` ignores a personal curl config, and must come first.
+priv fn fetch(input: Lookup) -> str needs { std.sys.Process } fails { Problem } {
+    let url = lookup_url(input)?
+    let site = input.source.label()
+    let cmd = std.sys.command("curl.exe")
+    cmd.args = ["--disable", "--silent", "--show-error", "--fail", "--proto", "=https", "--max-time", "15", "--url", move url]
+    std.sys.timeout(mut cmd, 20 * 1_000_000_000)
+    let out = std.sys.run_bytes(cmd, 4 * 1024 * 1024) ?? fail Problem {
+        message: "Cannot launch curl.exe, which comes with Windows 10 and 11.",
+    }
+    if out.timed_out || out.truncated || !(out.status is .Code(0)) {
+        fail Problem { message: web_reason(site, out.status, std.text.from_utf8_lossy(out.stderr)) }
+    }
+    std.text.from_utf8_lossy(out.stdout)
+}

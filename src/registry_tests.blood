@@ -1,0 +1,57 @@
+namespace bloody
+
+test "searches become fixed addresses with an escaped query" {
+    assert lookup_url(Lookup { source: .Hub, query: "my db&page=9" })?
+        == "https://hub.docker.com/v2/search/repositories/?page_size=25&query=my%20db%26page%3D9"
+    assert lookup_url(Lookup { source: .Hub, repo: "nginx", query: "alp" })?
+        == "https://hub.docker.com/v2/repositories/library/nginx/tags?page_size=100&name=alp"
+    assert lookup_url(Lookup { source: .Hub, repo: "grafana/grafana" })?.contains("/repositories/grafana/grafana/tags?")
+    assert lookup_url(Lookup { source: .Quay, repo: "a/b", query: "v3." })?.ends_with("/repository/a/b/tag/?onlyActiveTags=true&limit=100&filter_tag_name=like:v3.")
+    for repo in ["../../admin", "a//b", "a/", "a?x=1", "a b", "--url"] {
+        assert (try lookup_url(Lookup { source: .Hub, repo: repo.clone() })).is_err()
+    }
+    assert (try lookup_url(Lookup { source: .Local, query: "x" })).is_err()
+}
+
+test "Docker Hub answers list official images first and drop unusable names" {
+    let raw = r#"{"count":4,"next":"","results":[{"repo_name":"mcp/redis","short_description":"Access to\u001b Redis","star_count":14,"pull_count":210162,"is_official":false},{"repo_name":"redis","short_description":"Fast data platform.","pull_count":12063491264,"is_official":true},{"repo_name":"--privileged","pull_count":1},{"repo_name":"a/b","short_description":null,"pull_count":7}]}"#
+    let rows = found(Lookup { source: .Hub, query: "redis" }, raw)?
+    assert rows.map({ row => row.name.clone() }) == ["redis", "mcp/redis", "a/b"]
+    assert rows[0].official && rows[0].note == "12B pulls" && rows[0].detail == "Fast data platform."
+    // A description with control characters is left out.
+    assert rows[1].note == "210K pulls" && rows[1].detail == ""
+    let tags = r#"{"results":[{"name":"alpine","full_size":38804764,"last_updated":"2026-12-09T22:53:33.2Z","images":[]},{"name":"x y"},{"name":"old","full_size":null,"last_updated":null}]}"#
+    let versions = found(Lookup { source: .Hub, repo: "redis" }, tags)?
+    assert versions.len() == 2 && versions[0].detail == "2026-12-09" && versions[0].note == "37 MB"
+    assert versions[1].note == "" && versions[1].detail == ""
+    let noisy = r#"{"results":[{"name":"stable-alpine-perl"},{"name":"alpine-slim"},{"name":"alpine"}]}"#
+    assert found(Lookup { source: .Hub, repo: "nginx", query: "alpine" }, noisy)?.map({ row => row.name.clone() }) == ["alpine", "alpine-slim", "stable-alpine-perl"]
+    assert found(Lookup { source: .Hub, repo: "nginx" }, noisy)?[0].name == "stable-alpine-perl"
+    assert (try found(Lookup { source: .Hub }, "<html>")).is_err()
+}
+
+test "Quay answers use the full name and a readable description" {
+    let raw = r##"{"results":[{"kind":"repository","namespace":{"name":"prometheus","score":1},"name":"node-exporter","description":"# Node exporter\n\n[![Build](x)](y)"},{"namespace":{"name":"org"},"name":"web","description":null}]}"##
+    let rows = found(Lookup { source: .Quay, query: "x" }, raw)?
+    assert rows[0].name == "prometheus/node-exporter" && rows[0].detail == "Node exporter"
+    assert rows[1].name == "org/web" && rows[1].detail == ""
+    let tags = r#"{"tags":[{"name":"v3.17.0","size":null,"last_modified":"Fri, 01 Jan 2027 09:05:58 -0000"}],"page":1}"#
+    assert found(Lookup { source: .Quay, repo: "org/web" }, tags)?[0].detail == "01 Jan 2027"
+    assert online_reference(.Quay, "org/web", "v1") == "quay.io/org/web:v1"
+    assert online_reference(.Hub, "nginx", "alpine") == "nginx:alpine"
+}
+
+test "descriptions are one short line" {
+    assert summary("<h1 align=\"center\">\n\n## Alertmanager  \nmore") == "Alertmanager"
+    assert summary("examples and guides.</p>") == ""
+    assert summary("") == "" && summary("![logo](x)\n---") == ""
+    assert summary(std.text.repeat("é", 200)).len() <= 113
+    assert short_count(999) == "999" && short_count(1_500) == "1.5K" && short_count(13_774_509_225) == "13B"
+}
+
+test "search failures say what to do" {
+    assert web_reason("Quay", .Code(6), "").contains("internet connection")
+    assert web_reason("Docker Hub", .Code(22), "curl: (22) The requested URL returned error: 429").contains("Wait a minute")
+    assert web_reason("Docker Hub", .Code(22), "error: 404").contains("no public repository")
+    assert web_reason("Docker Hub", .Code(22), "error: 500").contains("did not answer")
+}

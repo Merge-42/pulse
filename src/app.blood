@@ -11,6 +11,7 @@ priv struct Item { id: str, label: str }
 priv enum Dialog {
     Closed
     Run
+    Find
     Remove { page: Page, items: Vec<Item> }
     Replace { input: Change, names: Vec<str> }
 }
@@ -23,6 +24,7 @@ priv enum Job {
     Stats
     Logs { id: str }
     Files { id: str, path: str }
+    Look { input: Lookup }
     Change { input: Change, label: str }
 }
 
@@ -33,6 +35,7 @@ priv enum Reply {
     Stats { rows: Vec<Usage> }
     Logs { id: str, text: str }
     Files { id: str, path: str, rows: Vec<Entry> }
+    Found { input: Lookup, rows: Vec<Found> }
     Changed { input: Change, label: str }
     Failed { job: Job, message: str }
 }
@@ -66,6 +69,10 @@ priv enum Msg {
     DropRow { list: List, ix: u64 }
     ReadOnly { ix: u64 }
     Restart
+    Find
+    LookIn { source: Source }
+    Seek { edits: u64 }
+    Take { name: str }
     Submit
     Act { op: str, id: str, name: str }
     Delete { page: Page, items: Vec<Item> }
@@ -128,6 +135,7 @@ priv struct App {
     fit: Option<Fit> = .None
     dialog: Dialog = .Closed
     form: Form = Form {}
+    finder: Finder = Finder {}
     toast: Option<Toast> = .None
     toasts: u64 = 0
     // Containers, images and volumes with an action in flight.
@@ -150,13 +158,15 @@ priv struct App {
 }
 
 @derive(Copy, Eq)
-priv enum Lane { Read, Quick, Slow }
+priv enum Lane { Read, Quick, Slow, Web }
 
 // Downloads and copies get their own lane, so a container still stops while an image arrives.
 pub fn Job.lane(job: Job) -> Lane {
     match job {
         .Change { input: .Run { .. } | .Save { .. } | .Add { .. }, .. } => .Slow
         .Change { .. } => .Quick
+        // A registry that never answers must not hold up the list.
+        .Look { .. } => .Web
         _ => .Read
     }
 }
@@ -170,6 +180,7 @@ priv fn perform(move job: Job) -> Reply needs { Engine } {
             .Stats => Reply.Stats { rows: Engine.stats()? }
             .Logs { id } => Reply.Logs { id: id.clone(), text: Engine.logs(id)? }
             .Files { id, path } => Reply.Files { id: id.clone(), path: path.clone(), rows: Engine.files(id, path)? }
+            .Look { input } => Reply.Found { input: input.clone(), rows: Engine.look(input)? }
             .Change { input, label } => {
                 Engine.change(input)?
                 Reply.Changed { input: input.clone(), label: label.clone() }
@@ -285,6 +296,7 @@ priv fn App.release(mut s: App, id: str) {
 priv fn App.field(mut s: App, into: Input, change: ui.FieldChange) {
     match into {
         .Query => { let _ = s.query.apply_change(change) }
+        .Find => { let _ = s.finder.query.apply_change(change) }
         .Filter => { let _ = s.filter.apply_change(change) }
         _ => s.form.edit(into, change)
     }
@@ -368,7 +380,7 @@ priv fn done_text(input: Change, label: str) -> str {
 priv const QUERY_ID: ui.Id = ui.key("root").child("page").child("tools").child("query")
 priv const LOG_ID: ui.Id = ui.key("root").child("page").child("inspector").child("log")
 priv const TERM_ID: ui.Id = ui.key("root").child("page").child("inspector").child("term")
-priv const IMAGE_ID: ui.Id = ui.key("root").child("run").child("center").child("middle").child("panel").child("form").child("image")
+priv const IMAGE_ID: ui.Id = ui.key("root").child("run").child("center").child("middle").child("panel").child("form").child("image-row").child("image")
 
 // A change ended, well or badly.
 priv fn App.settled(mut s: App, input: Change) {
@@ -388,7 +400,7 @@ priv fn App.settled(mut s: App, input: Change) {
 
 priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
     let read = match reply {
-        .Changed { .. } => false
+        .Changed { .. } | .Found { .. } => false
         .Failed { job, .. } => job.lane() == .Read
         _ => true
     }
@@ -435,6 +447,7 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             s.folder.ready = true
             s.folder.error = ""
         }
+        .Found { input, rows } => s.answered(input, move rows, "")
         .Changed { input, label } => {
             if input is .Run { .. } { s.form = Form {} }
             s.notify(mut cmds, done_text(input, label), .Ok)
@@ -462,6 +475,7 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
                     s.folder.ready = true
                     s.folder.error = message.clone()
                 }
+                .Look { input } => s.answered(input, [], message)
                 .Change { input, .. } => {
                     s.notify(mut cmds, message.clone(), .Danger)
                     s.settled(input)
@@ -516,6 +530,44 @@ priv fn App.shell_event(mut s: App, event: ShellEvent) {
     s.obey(actions, false)
 }
 
+// Searches a registry for what the picker shows, unless a search is already running.
+priv fn App.look(mut s: App) {
+    if s.finder.ready || s.finder.looking || !(s.dialog is .Find) { return }
+    s.finder.looking = true
+    s.push(.Look { input: s.finder.lookup() })
+}
+
+pub fn App.look_soon(mut s: App, mut cmds: ui.Cmds<Msg>) {
+    s.finder.clear()
+    if !s.finder.ready { cmds.after(std.time.millis(400), .Seek { edits: s.finder.edits }) }
+}
+
+priv fn App.answered(mut s: App, input: Lookup, move rows: Vec<Found>, error: str) {
+    s.finder.looking = false
+    if input != s.finder.lookup() {
+        s.look()
+        return
+    }
+    if s.finder.ready { return }
+    s.finder.rows = move rows
+    s.finder.error = error.clone()
+    s.finder.ready = true
+}
+
+priv fn App.take(mut s: App, name: str, mut cmds: ui.Cmds<Msg>) {
+    let (source, repo) = (s.finder.source, s.finder.repo.clone())
+    if source != .Local && repo.is_empty() {
+        s.finder.open_repo(name)
+        s.look()
+        cmds.focus(FIND_ID)
+        return
+    }
+    s.form.image.set(if source == .Local { name.clone() } else { online_reference(source, repo, name) })
+    s.form.error = ""
+    s.dialog = .Run
+    cmds.focus(IMAGE_ID)
+}
+
 // Every state change goes through here. It performs no I/O, so tests call it directly.
 priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     match move msg {
@@ -526,7 +578,11 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.refresh()
         }
         .Filter { group } => s.group = group
-        .Typed { into, change } => s.field(into, change)
+        .Typed { into, change } => {
+            let before = s.finder.query.value.clone()
+            s.field(into, change)
+            if into == .Find && s.finder.query.value != before { s.look_soon(mut cmds) }
+        }
         .Tick => { if s.reading == 0 { s.refresh() } }
         .FollowTick => s.tail()
         .Refresh => {
@@ -567,8 +623,12 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.clipboard = .Some(std.text.join(s.log_lines(), "\n"))
             s.notify(mut cmds, "Copied the visible log lines", .Info)
         }
-        .Back => {
-            if s.dialog is .Closed { s.close_inspector() } else { s.dialog = .Closed }
+        .Back => match s.dialog {
+            .Closed => s.close_inspector()
+            .Find if !s.finder.repo.is_empty() => s.finder.leave_repo()
+            // The picker opened over the run form, which kept its contents.
+            .Find => s.dialog = .Run
+            _ => s.dialog = .Closed
         }
         .Close => s.close_inspector()
         .Ask { dialog } => {
@@ -586,7 +646,27 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .DropRow { list, ix } => s.form.drop_row(list, ix)
         .ReadOnly { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].read_only = !s.form.mounts[ix].read_only } }
         .Restart => s.form.restart = !s.form.restart
+        .Find => {
+            s.finder = Finder { source: s.finder.source, looking: s.finder.looking, edits: s.finder.edits }
+            s.finder.clear()
+            s.dialog = .Find
+            s.push(.Images)
+            cmds.focus(FIND_ID)
+        }
+        .LookIn { source } => {
+            s.finder.look_in(source)
+            s.look()
+            cmds.focus(FIND_ID)
+        }
+        .Seek { edits } => { if edits == s.finder.edits { s.look() } }
+        .Take { name } => s.take(name, mut cmds)
         .Submit => {
+            if s.dialog is .Find {
+                // Enter in the search box takes the first match.
+                let rows = s.choices()
+                if rows.is_empty() { s.look() } else { s.take(rows[0].name, mut cmds) }
+                return
+            }
             let spec = s.form.spec()
             if (try run_arguments(spec)) is .Err(problem) {
                 s.form.error = problem.message.clone()

@@ -342,3 +342,111 @@ test "the smallest window still fits a full run form and the file list" {
         }
     }
 }
+
+priv const PICKER: ui.Id = ui.key("root").child("find").child("center").child("middle").child("panel")
+
+priv fn names(s: App) -> Vec<str> { s.choices().map { row => row.name.clone() } }
+
+// What typing in the picker does, without waiting for the pause.
+priv fn search_for(mut s: App, text: str) needs { Engine } {
+    s.finder.query.set(text)
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.look_soon(mut cmds)
+    say(mut s, .Seek { edits: s.finder.edits })
+}
+
+test "the picker fills the run form from an image on this PC" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .Ask { dialog: .Run })
+        s.form.name.set("kept")
+        let run = ui.key("root").child("run").child("center").child("middle").child("panel")
+        press(mut s, run.child("form").child("image-row").child("choose"))
+        // The one untagged image is left out.
+        assert s.dialog is .Find && names(s).len() == 7
+        search_for(mut s, "NODE")
+        assert names(s) == ["node:22-alpine", "node:20-alpine"]
+        press(mut s, PICKER.child("found").index(1))
+        assert s.dialog is .Run && s.form.image.value == "node:20-alpine" && s.form.name.value == "kept"
+        // Backing out changes nothing.
+        say(mut s, .Find)
+        assert s.finder.query.value == ""
+        press(mut s, PICKER.child("buttons").child("back"))
+        assert s.dialog is .Run && s.form.image.value == "node:20-alpine"
+    }
+}
+
+test "a registry search leads to a version, and back to the results" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        say(mut s, .Find)
+        say(mut s, .LookIn { source: .Hub })
+        // Nothing is sent until there is something to search for.
+        assert s.finder.ready && names(s).is_empty() && !s.finder.looking
+        search_for(mut s, "nginx")
+        assert names(s) == ["nginx", "nginx/nginx-ingress"]
+        press(mut s, PICKER.child("found").index(0))
+        assert s.finder.repo == "nginx" && names(s) == ["latest", "alpine", "1.30"]
+        say(mut s, .Back)
+        assert s.finder.query.value == "nginx" && names(s).len() == 2
+        say(mut s, .Submit)
+        search_for(mut s, "alp")
+        say(mut s, .Submit)
+        assert s.dialog is .Run && s.form.image.value == "nginx:alpine"
+        say(mut s, .Find)
+        say(mut s, .LookIn { source: .Quay })
+        search_for(mut s, "keycloak")
+        say(mut s, .Submit)
+        say(mut s, .Submit)
+        assert s.form.image.value == "quay.io/keycloak/keycloak:latest"
+    }
+}
+
+test "typing waits for a pause, and late search answers are ignored" {
+    let s = App { demo: false }
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Find, mut cmds)
+    update(mut s, .LookIn { source: .Hub }, mut cmds)
+    s.outbox.clear()
+    s.finder.query.set("post")
+    s.look_soon(mut cmds)
+    let early = s.finder.edits
+    s.finder.query.set("postgres")
+    s.look_soon(mut cmds)
+    update(mut s, .Seek { edits: early }, mut cmds)
+    assert s.outbox.is_empty()
+    update(mut s, .Seek { edits: s.finder.edits }, mut cmds)
+    assert s.outbox.len() == 1 && s.outbox[0].lane() == .Web && s.reading == 1
+    // A newer search waits for the running one, then replaces it.
+    s.finder.query.set("redis")
+    s.look_soon(mut cmds)
+    update(mut s, .Seek { edits: s.finder.edits }, mut cmds)
+    assert s.outbox.len() == 1
+    let old = Lookup { source: .Hub, query: "postgres" }
+    update(mut s, .Arrived { reply: .Found { input: old.clone(), rows: [Found { name: "postgres" }] } }, mut cmds)
+    assert !s.finder.ready && s.outbox.len() == 2
+    update(mut s, .Arrived { reply: .Failed { job: .Look { input: s.finder.lookup() }, message: "offline" } }, mut cmds)
+    assert s.finder.ready && s.finder.error == "offline" && s.reading == 1
+    // An answer that arrives after the picker closed starts nothing new.
+    s.finder.query.set("mysql")
+    s.look_soon(mut cmds)
+    update(mut s, .Back, mut cmds)
+    update(mut s, .Arrived { reply: .Found { input: old, rows: [] } }, mut cmds)
+    assert s.dialog is .Run && s.outbox.len() == 2
+}
+
+test "the picker fits the smallest window" {
+    provide { Engine.Demo } {
+        let s = demo_app()
+        let small = ui.Rect { x: 0.0, y: 0.0, w: 900.0, h: 520.0 }
+        let w = ui.Scene.open<Msg>(1024, small.w, small.h)
+        let sh = ui.FakeShell {}
+        say(mut s, .Find)
+        say(mut s, .LookIn { source: .Hub })
+        search_for(mut s, "nginx")
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, view)
+        for part in [PICKER, PICKER.child("sources"), PICKER.child("query"), PICKER.child("found").index(1), PICKER.child("buttons").child("back")] {
+            assert inside(w.rect_of(part), small)
+        }
+    }
+}

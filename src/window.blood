@@ -138,6 +138,7 @@ priv fn view(s: App, mut v: ui.View<Msg>) {
         match s.dialog {
             .Closed => {}
             .Run => run_dialog(s, look, mut v)
+            .Find => find_dialog(s, look, mut v)
             .Remove { page, items } => remove_dialog(page, items, look, mut v)
             .Replace { input, names } => replace_dialog(input, names, look, mut v)
         }

@@ -5,6 +5,7 @@ namespace bloody
 priv enum Input {
     Query
     Filter
+    Find
     Image
     Name
     Host { ix: u64 }

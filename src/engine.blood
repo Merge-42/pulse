@@ -82,6 +82,7 @@ priv shareable service Engine {
     fn stats() -> Vec<Usage> fails { Problem }
     fn logs(id: str) -> str fails { Problem }
     fn files(id: str, path: str) -> Vec<Entry> fails { Problem }
+    fn look(input: Lookup) -> Vec<Found> fails { Problem }
     fn change(input: Change) fails { Problem }
 }
 
@@ -347,6 +348,10 @@ pub layer Engine.Live: Engine needs { std.sys.Process, std.sys.Fs } {
         if !valid_id(id) || !valid_container_path(path) { fail Problem { message: "Invalid container path." } }
         // The trailing slash lists the folder behind a link. The locale fixes the date format.
         listing(wslc(["exec", "--env", "LC_ALL=C.UTF-8", id.clone(), "ls", "-lA", child_path(path, "")])?)
+    }
+
+    fn look(input: Lookup) -> Vec<Found> fails { Problem } {
+        found(input, fetch(input)?)?
     }
 
     fn change(input: Change) fails { Problem } {
