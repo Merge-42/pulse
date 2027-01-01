@@ -6,6 +6,14 @@
 
 Pulse is a small native Windows app for [WSL containers](https://learn.microsoft.com/en-us/windows/wsl/wsl-container), written entirely in [Blood](https://github.com/anomalyco/blood/tree/dev). It is one 4 MB `pulse.exe` that draws its own window with Direct3D 12 and DirectWrite and talks directly to `wslc.exe`. Image searches use the `curl.exe` that comes with Windows. There is no browser, web server, Docker daemon or Linux process behind it.
 
+**Pulse was built entirely by AI** to test how well Blood performs in a real Windows desktop app.
+
+- Blood’s [native UI library](https://blood-lang.org/#ui) draws the container list, live graphs and embedded terminal.
+- [Structured concurrency](https://blood-lang.org/#concurrency) lets you keep using the terminal while Pulse downloads an image or refreshes container stats.
+- [Typed effects](https://blood-lang.org/#effects) let the same interface switch between real WSL containers and an in-memory demo.
+
+> **Engineering sample only.** Pulse is provided as is, without warranty of any kind. Use it at your own risk.
+
 ![Pulse in demo mode, showing the containers table and a terminal inside one of them](docs/demo.png)
 
 ## 1. Start with the demo
