@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 priv fn fit(w: f32, h: f32) -> Fit {
     Fit { w, h, metrics: ui.terminal.CellMetrics.default_mono() }
@@ -137,7 +137,7 @@ test "a shell closes with its inspector and can start again" {
 
 test "the shell runs in the chosen container with a mark to hang up by" {
     let args = shell_arguments("ID", "7-42")
-    assert args[0] == "exec" && args.contains("BLOODY_SHELL=7-42")
+    assert args[0] == "exec" && args.contains("PULSE_SHELL=7-42")
     assert args[7] == "ID" && args[8] == "/bin/sh" && args[9] == "-c"
 }
 

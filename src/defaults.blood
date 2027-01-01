@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // What an image starts and which ports it exposes, unless a run says otherwise.
 priv struct Defaults {
@@ -27,7 +27,7 @@ priv enum Facts {
     Unknown { reason: str }
 }
 
-// An object whose fields Bloody has no use for.
+// An object whose fields Pulse has no use for.
 @derive(Copy, std.Json)
 priv struct Opaque {}
 

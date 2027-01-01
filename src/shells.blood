@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // What the window asks of the one open terminal. `serial` tells sessions apart.
 priv enum ShellOrder {
@@ -27,11 +27,11 @@ priv const LOGIN: str = "command -v bash >/dev/null 2>&1 && exec bash; exec sh"
 // Ending wslc.exe leaves the shell running inside the container. So each shell carries a
 // mark in its environment, and closing the tab sends SIGHUP to every process with that
 // mark, as closing any terminal does.
-priv const HANG_UP: str = "for e in /proc/[0-9]*/environ; do if grep -q \"BLOODY_SHELL=$$1\" \"$$e\" 2>/dev/null; then p=$${e#/proc/}; kill -HUP \"$${p%/environ}\"; fi; done"
+priv const HANG_UP: str = "for e in /proc/[0-9]*/environ; do if grep -q \"PULSE_SHELL=$$1\" \"$$e\" 2>/dev/null; then p=$${e#/proc/}; kill -HUP \"$${p%/environ}\"; fi; done"
 
 priv fn shell_arguments(id: str, mark: str) -> Vec<str> {
     [
-        "exec", "--interactive", "--tty", "--env", "TERM=xterm-256color", "--env", "BLOODY_SHELL=$mark",
+        "exec", "--interactive", "--tty", "--env", "TERM=xterm-256color", "--env", "PULSE_SHELL=$mark",
         id.clone(), "/bin/sh", "-c", LOGIN,
     ]
 }

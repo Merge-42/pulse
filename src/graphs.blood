@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // Blue and orange stay apart for every common kind of colour blindness, on both themes.
 priv fn line_colors(light: bool) -> [ui.Color; 2] {

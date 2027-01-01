@@ -2,7 +2,7 @@
 # tools/toolchain host|windows
 # Assemble a compiler prefix in .native/ from the tools pinned in mise.toml.
 # Blood trusts C headers only under the prefix that holds its Clang, so each
-# target gets its own. `host` runs the tests in WSL. `windows` builds bloody.exe:
+# target gets its own. `host` runs the tests in WSL. `windows` builds pulse.exe:
 # xwin downloads the Microsoft C runtime and Windows SDK, and asks you to accept
 # their license.
 set -eu

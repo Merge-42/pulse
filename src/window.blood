@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // Segoe MDL2 Assets ships with Windows 10 and 11 and holds the glyphs below.
 priv const FACE_ICON: u8 = ui.FACE_USER
@@ -171,7 +171,7 @@ priv fn header(s: App, look: Look, mut v: ui.View<Msg>) {
     let bar = v.style(ui.Style { bg: .Some(look.c.surface), pad: ui.Insets.xy(20.0, 11.0) })
     v.row("header", ui.Box { align: .Center, gap: 12.0, style: bar }) { mut v =>
         let brand = v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(look.c.text) })
-        v.text("brand", "Bloody", brand)
+        v.text("brand", "Pulse", brand)
         let page: u64 = match s.page { .Containers => 0, .Images => 1, .Volumes => 2 }
         ui.kit.segments(mut v, "pages", ["Containers", "Images", "Volumes"], page, 300.0, look.kit) { i =>
             .Show { page: if i == 0 { .Containers } else if i == 1 { .Images } else { .Volumes } }

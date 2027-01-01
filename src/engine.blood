@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // WSLC emits one object per line. Decode only the fields the GUI needs.
 // In particular, never decode Labels or the environment.

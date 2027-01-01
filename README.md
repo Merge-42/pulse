@@ -1,10 +1,12 @@
-<img src="assets/icon.svg" width="46" height="46" alt="">
+<img align="left" src="assets/icon.svg" width="76" height="76" alt="">
 
-# Bloody
+# Pulse
 
-A small native Windows app for [WSL containers](https://learn.microsoft.com/en-us/windows/wsl/wsl-container), written entirely in [Blood](https://github.com/anomalyco/blood/tree/dev). It is one 4 MB `bloody.exe` that draws its own window with Direct3D 12 and DirectWrite and talks directly to `wslc.exe`. Image searches use the `curl.exe` that comes with Windows. There is no browser, web server, Docker daemon or Linux process behind it.
+**WSL Container Manager**
 
-![Bloody in demo mode, showing the containers table and a terminal inside one of them](docs/demo.png)
+Pulse is a small native Windows app for [WSL containers](https://learn.microsoft.com/en-us/windows/wsl/wsl-container), written entirely in [Blood](https://github.com/anomalyco/blood/tree/dev). It is one 4 MB `pulse.exe` that draws its own window with Direct3D 12 and DirectWrite and talks directly to `wslc.exe`. Image searches use the `curl.exe` that comes with Windows. There is no browser, web server, Docker daemon or Linux process behind it.
+
+![Pulse in demo mode, showing the containers table and a terminal inside one of them](docs/demo.png)
 
 ## 1. Start with the demo
 
@@ -52,14 +54,14 @@ Close the window to quit. If a command is still running, the process finishes it
 
 ```sh
 mise run start      # build and open the real WSLC session
-mise run install    # copy to %LOCALAPPDATA%\Programs\Bloody and add to the Start menu
+mise run install    # copy to %LOCALAPPDATA%\Programs\Pulse and add to the Start menu
 ```
 
-Installing needs no administrator rights. To uninstall, delete that folder and the **Bloody** Start menu entry. The executable isn't signed, so Windows may warn you about it. See [Troubleshooting](#troubleshooting). That PC also needs the [Visual C++ runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
+Installing needs no administrator rights. To uninstall, delete that folder and the **Pulse** Start menu entry. The executable isn't signed, so Windows may warn you about it. See [Troubleshooting](#troubleshooting). That PC also needs the [Visual C++ runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist).
 
 The green **WSLC connected** badge means you are working on the real default session. An empty list is normal on first use. Containers managed by Docker Desktop are separate.
 
-To try a web server, choose **Run container**, enter `nginx:alpine` and the name `bloody-web`, and run it. The image exposes port 80, so the form publishes it as `8080` on `127.0.0.1` only. WSLC downloads the image if needed. Click the **8080:80** link to open it in your browser. Removing a container discards its writable layer and keeps images and volumes.
+To try a web server, choose **Run container**, enter `nginx:alpine` and the name `pulse-web`, and run it. The image exposes port 80, so the form publishes it as `8080` on `127.0.0.1` only. WSLC downloads the image if needed. Click the **8080:80** link to open it in your browser. Removing a container discards its writable layer and keeps images and volumes.
 
 - The list refreshes every eight seconds.
 - **Following** fetches the last 200 log lines every three seconds and scrolls to the end when they change. A faster log can skip lines. Use `wslc logs --follow NAME` for a continuous stream.
@@ -85,15 +87,15 @@ To try a web server, choose **Run container**, enter `nginx:alpine` and the name
 - Setting an entrypoint also drops the image's own command, as with Docker. An entrypoint of `""` clears the image's.
 - A container whose command finishes straight away appears under **Stopped**, with its output in **Logs**.
 
-For an image that isn't on this PC, Bloody reads these facts from its registry without downloading it: Docker Hub, Quay, `ghcr.io` or `mcr.microsoft.com`. Other registries and private images work too, but the form can't show their ports until the image is on this PC. Each check of a new Docker Hub image counts toward Docker's hourly limit for anonymous downloads.
+For an image that isn't on this PC, Pulse reads these facts from its registry without downloading it: Docker Hub, Quay, `ghcr.io` or `mcr.microsoft.com`. Other registries and private images work too, but the form can't show their ports until the image is on this PC. Each check of a new Docker Hub image counts toward Docker's hourly limit for anonymous downloads.
 
-Bloody sends a registry only two things: what you type in its search, and the name in the image box when that image isn't on this PC. The second happens when you pause typing.
+Pulse sends a registry only two things: what you type in its search, and the name in the image box when that image isn't on this PC. The second happens when you pause typing.
 
 **Stats** graphs CPU, memory, network and disk over the last five minutes.
 
 ![Four graphs for one demo container: CPU, memory, network and disk](docs/stats.png)
 
-- WSLC only reports the present, so Bloody keeps the history itself, in memory. It starts when Bloody opens and ends when you close it.
+- WSLC only reports the present, so Pulse keeps the history itself, in memory. It starts when Pulse opens and ends when you close it.
 - It measures every eight seconds, or about every three while the graphs are open. A gap in a line means the container wasn't running.
 - 100% CPU is one core, so a busy container can go higher.
 - Network and disk speeds come from WSLC's running totals, which it rounds to about three digits. After a few gigabytes, slow traffic shows up in steps.
@@ -135,13 +137,13 @@ Blood has its own HTTP client, but its documentation says its TLS is unaudited a
 
 Two safety rules are worth knowing before you change the terminal. Ending `wslc exec` leaves its shell running in the container, so `src/shells.blood` marks each shell and hangs it up on close. And a program's output may draw on the screen but never set your clipboard or open a link, so `src/pane.blood` ignores those requests unless you made them.
 
-`ui.terminal` can also attach to remote terminals, so [package.blood](package.blood) has to approve its HTTP dependencies. Bloody doesn't use them.
+`ui.terminal` can also attach to remote terminals, so [package.blood](package.blood) has to approve its HTTP dependencies. Pulse doesn't use them.
 
 For a first edit, change a sample row in `src/demo.blood` and run `mise run demo`. To add a command, implement it in both engine layers, add a `Msg`, then test it in `src/app_tests.blood`. Those tests press real buttons in an off-screen window and never touch WSLC.
 
 ```sh
 mise run check     # blood check, blood test, blood lint (runs in WSL)
-mise run build     # optimized bloody.exe
+mise run build     # optimized pulse.exe
 ```
 
 ## 4. What mise provides
@@ -153,8 +155,8 @@ Blood only trusts C headers that sit beside its compiler. [tools/toolchain](tool
 ## Troubleshooting
 
 - **WSLC unavailable**: Run `wslc version` in a Windows terminal. See [Microsoft's setup instructions](https://learn.microsoft.com/en-us/windows/wsl/tutorials/wsl-containers).
-- **Defender quarantines `bloody.exe`**: During development, Defender blocked some builds, including one of 0.5.0, as `Trojan:Win32/Bearfoos.B!ml`. The `!ml` ending marks a guess by its machine-learning model, which new unsigned programs can trigger. If you built it yourself and trust the source, [report it to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) or sign the executable. Don't turn Defender off.
-- **The build can't replace `bloody.exe`**: Close Bloody first. Windows locks a running executable.
+- **Defender quarantines `pulse.exe`**: During development, Defender blocked some builds, including one of 0.5.0, as `Trojan:Win32/Bearfoos.B!ml`. The `!ml` ending marks a guess by its machine-learning model, which new unsigned programs can trigger. If you built it yourself and trust the source, [report it to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission) or sign the executable. Don't turn Defender off.
+- **The build can't replace `pulse.exe`**: Close Pulse first. Windows locks a running executable.
 - **Image search fails, or the form can't tell which ports an image exposes**: Both need `curl.exe` and direct HTTPS access to the registry. Behind a proxy, set `HTTPS_PROXY`. You can always type the image name and ports instead.
 - **A command takes a while**: Pulls and copies can take up to 15 minutes and other commands 45 seconds. After a timeout, refresh to check the container before retrying.
 - **A new Blood release**: Blood is pre-alpha and its Windows support is experimental. The package pins 0.0.30 and locks its dependencies, so upgrade on purpose.

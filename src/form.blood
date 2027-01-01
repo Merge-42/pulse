@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // Each text box in the window. The numbers pick a row in the run form.
 @derive(Copy, Eq)

@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 priv fn field_style(mut v: ui.View<Msg>, look: Look, key: str, f: ui.TextField) -> ui.StyleId {
     v.style(ui.Style {

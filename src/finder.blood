@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // The image picker. It opens over the run form and fills its Image box.
 priv struct Finder {

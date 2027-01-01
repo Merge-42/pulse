@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // Runs queued jobs on this thread, the way the lanes do in the real app.
 priv fn settle(mut s: App) needs { Engine } {

@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // ui.WindowHost belongs to the window thread. This one call is safe from any thread,
 // so worker lanes use it to wake the window when a reply is ready.
@@ -35,7 +35,8 @@ priv fn lane(orders: std.sync.Channel<Order>, replies: std.sync.Channel<Reply>) 
 priv fn shell(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     let size = ui.Size { w: 1180.0, h: 760.0 }
     let min = ui.Size { w: 900.0, h: 520.0 }
-    sh.window_with(ui.app.MAIN, if s.demo { "Bloody (Demo)" } else { "Bloody" }, ui.app.WindowSpec {
+    let title = "Pulse — WSL Container Manager"
+    sh.window_with(ui.app.MAIN, if s.demo { "$title (Demo)" } else { title }, ui.app.WindowSpec {
         kind: .Standard { initial_size: size, min: .Some(min) }
         theme: if s.light { .Light } else { .Dark }
     })

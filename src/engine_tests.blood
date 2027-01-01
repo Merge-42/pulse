@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 priv const SAMPLE_ID: str = "47846e059f5dbbc62c675e17ebabddb6b48e91139bf07f322ad4f7d0fde82648"
 

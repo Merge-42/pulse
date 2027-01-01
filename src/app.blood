@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 @derive(Copy, Eq)
 priv enum Group { All, Running, Stopped }

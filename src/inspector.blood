@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 priv const TABS: [str; 5] = ["Logs", "Stats", "Terminal", "Files", "Details"]
 

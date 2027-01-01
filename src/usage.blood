@@ -1,6 +1,6 @@
-namespace bloody
+namespace pulse
 
-// WSLC reports only what a container uses right now, so Bloody keeps the last few minutes itself.
+// WSLC reports only what a container uses right now, so Pulse keeps the last few minutes itself.
 
 priv const SPAN_NS: u64 = 300_000_000_000
 // Readings further apart than this are not joined. The container was stopped in between.

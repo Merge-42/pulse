@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 test "an image says what it starts and which ports it exposes" {
     let raw = r#"[{"Architecture":"amd64","Config":{"Cmd":["nginx","-g","daemon off;"],"Entrypoint":["/docker-entrypoint.sh"],"Env":["A=b"],"ExposedPorts":{"8443/tcp":{},"80/tcp":{},"53/udp":{},"9/sctp":{}},"Volumes":null},"Id":"sha256:55"}]"#

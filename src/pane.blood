@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // Connects window input to `ui.terminal`, which draws the screen and encodes the keys.
 // Everything here is pure: the effects land in `App` and the event loop carries them out.

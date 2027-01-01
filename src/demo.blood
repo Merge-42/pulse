@@ -1,4 +1,4 @@
-namespace bloody
+namespace pulse
 
 // The demo layer has no process capability. A fresh launch resets all edits.
 priv struct Sandbox {

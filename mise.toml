@@ -26,19 +26,19 @@ run = ["blood check", "blood test", "blood lint"]
 description = "Build the Windows executable"
 depends = ["sdk"]
 env = { BLOOD_CC = "{{config_root}}/.native/windows/bin/x86_64-pc-windows-msvc-clang" }
-run = "blood build --target x86_64-pc-windows-msvc -o bloody.exe"
+run = "blood build --target x86_64-pc-windows-msvc -o pulse.exe"
 
 [tasks.start]
-description = "Open Bloody for the default WSLC session"
+description = "Open Pulse for the default WSLC session"
 depends = ["build"]
-run = "./bloody.exe"
+run = "./pulse.exe"
 
 [tasks.demo]
-description = "Open Bloody with simulated data and actions"
+description = "Open Pulse with simulated data and actions"
 depends = ["build"]
-run = "./bloody.exe --demo"
+run = "./pulse.exe --demo"
 
 [tasks.install]
-description = "Install Bloody for your Windows user and add it to the Start menu"
+description = "Install Pulse for your Windows user and add it to the Start menu"
 depends = ["build"]
 run = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/install.ps1"
