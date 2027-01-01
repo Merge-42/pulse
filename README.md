@@ -10,13 +10,25 @@ Pulse is a small native Windows app for [WSL containers](https://learn.microsoft
 
 ## 1. Start with the demo
 
-Build in WSL. The app itself runs on Windows.
+Build Pulse in x86-64 WSL. The app runs on Windows.
 
-```sh
-mise run demo
+### Install mise in WSL
+
+Pulse uses [mise](https://mise.jdx.dev/getting-started.html) to install the build tools and run project tasks. If `mise --version` already works in WSL, skip to [Set up Pulse](#set-up-pulse).
+
+For Bash, run these commands once in your WSL terminal. The installer adds mise to `~/.bashrc`, and `source` loads it in the current shell.
+
+```bash
+curl -fsSL https://mise.run/bash | sh
+source ~/.bashrc
+mise --version
 ```
 
-On a fresh x86-64 WSL checkout, review and trust the project config, then install the tools first.
+For other shells, follow the [mise shell setup guide](https://mise.jdx.dev/shell-setup.html).
+
+### Set up Pulse
+
+From the root of the Pulse checkout, review [mise.toml](mise.toml), then run these commands once to install the build tools, Blood and the Windows SDK.
 
 ```sh
 mise trust
@@ -25,6 +37,13 @@ curl -fsSL https://blood-lang.org/install.sh -o /tmp/install-blood.sh
 sh /tmp/install-blood.sh --version 0.0.30
 mise exec -- blood pkg fetch
 mise run sdk      # asks you to accept Microsoft's SDK license, once
+```
+
+### Run the demo
+
+Run this from the project root whenever you want to build and open the demo.
+
+```sh
 mise run demo
 ```
 
