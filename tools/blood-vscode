@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mise run host >&2
+BLOOD_CC="$root/.native/host/bin/clang" exec "$HOME/.blood/bin/blood" "$@"
