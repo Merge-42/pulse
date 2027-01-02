@@ -1,0 +1,135 @@
+namespace pulse
+
+// Start with one fitted terminal. A second session is enough to deliver
+// messages from the first one after a restart or a container switch.
+@derive(Copy, Eq, Hash)
+priv enum SessionPhase { Open, Hidden, Ended, HiddenEnded, Closed, Stopped, Invalid }
+
+@derive(Copy, Eq, Hash)
+priv struct SessionState { phase: SessionPhase = .Open, serial: u64 = 1, other: bool = false }
+
+@derive(Copy, Show)
+priv enum SessionAction { Hide, Show, Fit, Switch, Stop, Gone, Close, Exit(u64), Reopen(u64) }
+
+@derive(Copy)
+priv struct Sessions {}
+
+impl verify.Model<SessionState, SessionAction> for Sessions {
+    fn init(_m: Self, mut out: Vec<SessionState>) { out.push(SessionState {}) }
+
+    fn actions(_m: Self, s: SessionState, mut out: Vec<SessionAction>) {
+        out.push(.Close)
+        out.push(.Fit)
+        out.push(.Exit(1))
+        if s.serial == 2 { out.push(.Exit(2)); out.push(.Reopen(1)) }
+        if s.phase == .Closed || s.phase == .Stopped { return }
+        out.push(.Stop)
+        out.push(.Gone)
+        if s.phase == .Open { out.push(.Hide) }
+        if s.phase == .Hidden || s.phase == .HiddenEnded { out.push(.Show) }
+        if s.serial == 1 {
+            out.push(.Switch)
+            if s.phase == .Ended { out.push(.Reopen(1)) }
+        }
+    }
+
+    fn step(_m: Self, s: SessionState, a: SessionAction) -> Option<SessionState> {
+        let next = s
+        match a {
+            .Close | .Gone => { next.phase = .Closed; next.other = false }
+            .Stop => next.phase = .Stopped
+            .Switch => next = SessionState { serial: 2, other: true }
+            .Hide => next.phase = .Hidden
+            .Show => next.phase = if s.phase == .HiddenEnded { .Ended } else { .Open }
+            .Exit(i) if s.serial == i && s.phase == .Open => next.phase = .Ended
+            .Exit(i) if s.serial == i && s.phase == .Hidden => next.phase = .HiddenEnded
+            .Reopen(i) if s.phase == .Ended && i == s.serial => next = SessionState { serial: 2 }
+            _ => {}
+        }
+        .Some(next)
+    }
+}
+
+impl verify.Named<SessionAction> for Sessions {
+    fn action_name(_m: Self, a: SessionAction) -> str { "$a" }
+}
+
+priv fn session_rows(state: str) -> Vec<Container> {
+    [
+        Container { id: "a", name: "a", image: "test", state: state.clone() },
+        Container { id: "b", name: "b", image: "test", state: state.clone() },
+    ]
+}
+
+// Simulate the worker's single live shell by consuming Pulse's real orders.
+priv struct SessionUI {
+    app: App = App { demo: false }
+    live: u64 = 0
+    invalid: bool = false
+}
+
+priv fn SessionUI.dispatch(mut t: SessionUI, move msg: Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut t.app, move msg, mut cmds)
+    for order in std.mem.take(mut t.app.shell_box) {
+        match order {
+            .Open { serial, id, .. } => {
+                if t.live != 0 || id != t.app.selected { t.invalid = true }
+                t.live = serial
+            }
+            .Close => t.live = 0
+            _ => if t.live == 0 { t.invalid = true }
+        }
+    }
+}
+
+impl verify.Sut<SessionState, SessionAction> for SessionUI {
+    fn reset(mut t: Self) {
+        t.app = App { demo: false, loaded: true, rows: session_rows("running") }
+        t.live = 0
+        t.invalid = false
+        t.dispatch(.Select { id: "a", tab: .Terminal })
+        t.dispatch(.Fitted { fit: fit(172.0, 98.0) })
+    }
+
+    fn apply(mut t: Self, a: SessionAction) fails { verify.Refused } {
+        let id = t.app.selected.clone()
+        match a {
+            .Hide => t.dispatch(.Select { id, tab: .Stats })
+            .Show => t.dispatch(.Select { id, tab: .Terminal })
+            .Fit => t.dispatch(.Fitted { fit: fit(172.0, 98.0) })
+            .Switch => t.dispatch(.Select { id: "b", tab: .Terminal })
+            .Stop => t.dispatch(.Arrived { reply: .Containers { rows: session_rows("exited") } })
+            .Gone => t.dispatch(.Arrived { reply: .Containers { rows: [] } })
+            .Close => t.dispatch(.Close)
+            .Exit(serial) => {
+                if t.live == serial { t.live = 0 }
+                t.dispatch(.Shell { event: .Ended { serial } })
+            }
+            .Reopen(serial) => t.dispatch(.Reopen { serial })
+        }
+    }
+
+    fn observe(t: Self) -> SessionState {
+        let s = t.app
+        let phase: SessionPhase = match s.term {
+            _ if t.invalid => .Invalid
+            .None if t.live != 0 => .Invalid
+            .None if s.selected.is_empty() => .Closed
+            .None if !s.running(s.selected) => .Stopped
+            .Some(term) if term.id != s.selected || term.serial != s.terms || !s.running(s.selected) => .Invalid
+            .Some(term) if term.ended && t.live == 0 => if s.tab == .Terminal { .Ended } else { .HiddenEnded }
+            .Some(term) if !term.ended && term.serial == t.live => if s.tab == .Terminal { .Open } else { .Hidden }
+            _ => .Invalid
+        }
+        SessionState { phase, serial: s.terms, other: s.selected == "b" }
+    }
+}
+
+test "terminal lifecycle keeps at most one live shell and closes it with its owner" {
+    let spec = verify.spec<Sessions, SessionState, SessionAction>(Sessions {})
+    let space = spec.explore(verify.ExploreOptions { name: "terminal lifecycle" })
+    let ui = SessionUI {}
+    spec.conform(space, mut ui, verify.ConformOptions { name: "terminal lifecycle" })
+    assert space.states_len() == 17
+}

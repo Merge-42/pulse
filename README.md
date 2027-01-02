@@ -184,7 +184,7 @@ mise run build     # optimized pulse.exe
 
 ### Model checking
 
-`mise run check` runs Blood’s `verify` library against Pulse’s update logic. The [models](docs/model-checking.md) cover container cleanup, volume deletion, confirmation dialogs and registry searches. They caught bugs including a delayed click that could approve a cancelled removal.
+`mise run check` runs Blood’s `verify` library against Pulse’s update logic. The [models](docs/model-checking.md) cover container cleanup, volume deletion, confirmation dialogs, registry searches and terminal sessions. They caught bugs including a delayed click that could approve a cancelled removal.
 
 ## 4. What mise provides
 

@@ -17,6 +17,10 @@ Blood’s `verify` library explores every reachable state in each finite model. 
 
 [The search model](../src/search_tests.blood) checks 35 states for both successful and failed replies. It changes queries, switches registries, returns to local images and closes or reopens the picker. A reply can arrive before or after the typing timer. Only the latest edit can supply results or errors, even when the text matches an earlier search.
 
+## Terminal lifecycle
+
+[The terminal model](../src/terminal_tests.blood) checks 17 states across two shell sessions. It replays window events and feeds the resulting orders to a simulated worker. Switching tabs keeps a live shell. Closing the panel, switching containers or seeing a stopped or missing container must release it. Late exit and reopen messages from the previous session cannot affect the new one.
+
 ## Scope
 
-The models check Pulse’s decisions for the events and data described here. They cannot establish what happens outside Pulse after it queues a command, such as a container restarting before WSLC executes a removal.
+The models check Pulse’s decisions for the events and data described here. They cannot establish what happens outside Pulse after it queues a command, such as a container restarting before WSLC executes a removal. The terminal check ends at the close order. A live container can ignore a hangup signal.

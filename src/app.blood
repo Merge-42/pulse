@@ -96,7 +96,7 @@ priv enum Msg {
     PaneTick
     Pasted { text: str }
     Shell { event: ShellEvent }
-    Reopen
+    Reopen { serial: u64 }
     Arrived { reply: Reply }
     Fade { serial: u64 }
 }
@@ -472,7 +472,9 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             let gone = !s.selected.is_empty() && !s.rows.any { row => row.id == s.selected }
             if gone {
                 s.close_inspector()
-            } else if !was_running && s.running(s.selected) && s.tab == .Files {
+            } else if !s.running(s.selected) {
+                s.close_shell()
+            } else if !was_running && s.tab == .Files {
                 let path = s.folder.path.clone()
                 s.list_folder(move path)
             }
@@ -609,7 +611,7 @@ priv fn App.shell_event(mut s: App, event: ShellEvent) {
     match event {
         // Output can still arrive from a session that was just closed.
         .Output { serial, bytes } => {
-            if serial == term.serial { term.pane.feed(bytes.view_of(), s.now_ns, mut actions) }
+            if serial == term.serial && !term.ended { term.pane.feed(bytes.view_of(), s.now_ns, mut actions) }
         }
         .Ended { serial } => { if serial == term.serial { term.ended = true } }
     }
@@ -927,7 +929,8 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Pasted { text } => s.pane_input(.Paste(text), s.now_ns)
         .Shell { event } => s.shell_event(event)
-        .Reopen => {
+        .Reopen { serial } => {
+            if s.tab != .Terminal || !(s.term is .Some(term) && term.ended && term.serial == serial) { return }
             s.close_shell()
             s.open_shell()
             cmds.focus(TERM_ID)
