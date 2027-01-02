@@ -24,7 +24,7 @@ priv enum Job {
     Stats
     Logs { id: str }
     Files { id: str, path: str }
-    Look { input: Lookup }
+    Look { input: Lookup, edits: u64 }
     Inspect { image: str }
     Setup { id: str }
     Change { input: Change, label: str }
@@ -37,7 +37,7 @@ priv enum Reply {
     Stats { rows: Vec<Usage> }
     Logs { id: str, text: str }
     Files { id: str, path: str, rows: Vec<Entry> }
-    Found { input: Lookup, rows: Vec<Found> }
+    Found { edits: u64, rows: Vec<Found> }
     Inspected { image: str, defaults: Defaults }
     Setup { setup: Setup }
     Changed { input: Change, label: str }
@@ -205,7 +205,7 @@ priv fn perform(move job: Job) -> Reply needs { Engine } {
             .Stats => Reply.Stats { rows: Engine.stats()? }
             .Logs { id } => Reply.Logs { id: id.clone(), text: Engine.logs(id)? }
             .Files { id, path } => Reply.Files { id: id.clone(), path: path.clone(), rows: Engine.files(id, path)? }
-            .Look { input } => Reply.Found { input: input.clone(), rows: Engine.look(input)? }
+            .Look { input, edits } => Reply.Found { edits, rows: Engine.look(input)? }
             .Inspect { image } => Reply.Inspected { image: image.clone(), defaults: Engine.defaults(image)? }
             .Setup { id } => Reply.Setup { setup: Engine.setup(id)? }
             .Change { input, label } => {
@@ -509,7 +509,7 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             s.folder.ready = true
             s.folder.error = ""
         }
-        .Found { input, rows } => s.answered(input, move rows, "")
+        .Found { edits, rows } => s.answered(edits, move rows, "")
         .Inspected { image, defaults } => s.inspected(image, .Known { defaults })
         .Setup { setup } => { if setup.id == s.selected { s.setup = .Some(move setup) } }
         .Changed { input, label } => {
@@ -543,7 +543,7 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
                     s.folder.ready = true
                     s.folder.error = message.clone()
                 }
-                .Look { input } => s.answered(input, [], message)
+                .Look { edits, .. } => s.answered(edits, [], message)
                 .Inspect { image } => s.inspected(image, .Unknown { reason: message.clone() })
                 .Setup { id } => { if id == s.selected { s.setup_error = message.clone() } }
                 .Change { input, .. } => {
@@ -619,9 +619,14 @@ priv fn App.shell_event(mut s: App, event: ShellEvent) {
 
 // Searches a registry for what the picker shows, unless a search is already running.
 priv fn App.look(mut s: App) {
-    if s.finder.ready || s.finder.looking || !(s.dialog is .Find) { return }
-    s.finder.looking = true
-    s.push(.Look { input: s.finder.lookup() })
+    if s.finder.ready || !(s.dialog is .Find) { return }
+    if s.finder.active is .Some(_) {
+        s.finder.waiting = true
+        return
+    }
+    s.finder.waiting = false
+    s.finder.active = .Some(s.finder.edits)
+    s.push(.Look { input: s.finder.lookup(), edits: s.finder.edits })
 }
 
 pub fn App.look_soon(mut s: App, mut cmds: ui.Cmds<Msg>) {
@@ -629,10 +634,14 @@ pub fn App.look_soon(mut s: App, mut cmds: ui.Cmds<Msg>) {
     if !s.finder.ready { cmds.after(std.time.millis(400), .Seek { edits: s.finder.edits }) }
 }
 
-priv fn App.answered(mut s: App, input: Lookup, move rows: Vec<Found>, error: str) {
-    s.finder.looking = false
-    if input != s.finder.lookup() {
-        s.look()
+// The same text can belong to a later edit or a newly opened picker.
+priv fn App.answered(mut s: App, edits: u64, move rows: Vec<Found>, error: str) {
+    if s.finder.active != .Some(edits) { return }
+    s.finder.active = .None
+    if !(s.dialog is .Find) { return }
+    if edits != s.finder.edits {
+        // Only start a replacement if its timer fired or the user asked for it.
+        if s.finder.waiting { s.look() }
         return
     }
     if s.finder.ready { return }
@@ -811,7 +820,7 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReadOnly { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].read_only = !s.form.mounts[ix].read_only } }
         .Restart => s.form.restart = !s.form.restart
         .Find => {
-            s.finder = Finder { source: s.finder.source, looking: s.finder.looking, edits: s.finder.edits }
+            s.finder = Finder { source: s.finder.source, active: s.finder.active, edits: s.finder.edits }
             s.finder.clear()
             s.dialog = .Find
             s.push(.Images)

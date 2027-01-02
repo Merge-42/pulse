@@ -15,7 +15,8 @@ priv struct Finder {
     // Counts edits, so a search starts only once typing pauses.
     edits: u64 = 0
     // One search runs at a time. A newer one waits for its answer.
-    looking: bool = false
+    active: Option<u64> = .None
+    waiting: bool = false
 }
 
 pub fn Finder.lookup(f: Finder) -> Lookup {
@@ -32,6 +33,7 @@ pub fn Finder.clear(mut f: Finder) {
     f.error = ""
     f.ready = f.source == .Local || f.too_short()
     f.edits += 1
+    f.waiting = false
 }
 
 pub fn Finder.look_in(mut f: Finder, source: Source) {
