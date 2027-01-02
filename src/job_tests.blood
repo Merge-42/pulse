@@ -1,0 +1,166 @@
+namespace pulse
+
+// A burst of work across the five job lanes. Each lane answers in order,
+// but any nonempty lane may finish next, successfully or with an error.
+@derive(Copy, Eq, Hash)
+priv struct Workload {
+    reads: u64 = 6
+    quick: u64 = 2  // Stop, delete a batch
+    slow: u64 = 3   // Save, add files, run
+    web: u64 = 2    // Inspect, search
+    sample: bool = true
+    inconsistent: bool = false
+}
+
+@derive(Copy)
+priv struct Finish { lane: Lane, failed: bool }
+
+@derive(Copy)
+priv struct Jobs {}
+
+impl verify.Model<Workload, Finish> for Jobs {
+    fn init(_m: Self, mut out: Vec<Workload>) { out.push(Workload {}) }
+
+    fn actions(_m: Self, s: Workload, mut out: Vec<Finish>) {
+        for failed in [false, true] {
+            if s.reads > 0 { out.push(Finish { lane: .Read, failed }) }
+            if s.quick > 0 { out.push(Finish { lane: .Quick, failed }) }
+            if s.slow > 0 { out.push(Finish { lane: .Slow, failed }) }
+            if s.web > 0 { out.push(Finish { lane: .Web, failed }) }
+            if s.sample { out.push(Finish { lane: .Meter, failed }) }
+        }
+    }
+
+    fn step(_m: Self, s: Workload, a: Finish) -> Option<Workload> {
+        let next = s
+        match a.lane {
+            .Read => next.reads -= 1
+            .Web => next.web -= 1
+            .Meter => next.sample = false
+            .Quick => { next.quick -= 1; next.reads += 1; next.sample = true }
+            .Slow => {
+                next.slow -= 1
+                // Adding files reloads the folder. Running refreshes the list
+                // and requests a measurement unless one is already pending.
+                if s.slow <= 2 { next.reads += 1 }
+                if s.slow == 1 { next.sample = true }
+            }
+        }
+        .Some(next)
+    }
+}
+
+impl verify.Named<Finish> for Jobs {
+    fn action_name(_m: Self, a: Finish) -> str {
+        let lane = match a.lane {
+            .Read => "read", .Quick => "quick", .Slow => "slow", .Web => "web", .Meter => "sample"
+        }
+        if a.failed { "$lane failure" } else { "$lane success" }
+    }
+}
+
+priv fn job_rows() -> Vec<Container> {
+    [
+        Container { id: "db", name: "db", image: "test", state: "running" },
+        Container { id: "worker", name: "worker", image: "test", state: "running" },
+        Container { id: "a", name: "a", image: "test", state: "exited" },
+        Container { id: "b", name: "b", image: "test", state: "exited" },
+    ]
+}
+
+priv fn job_success(job: Job) -> Reply {
+    match job {
+        .Containers => .Containers { rows: job_rows() }
+        .Images => .Images { rows: [] }
+        .Volumes => .Volumes { rows: [] }
+        .Stats => .Stats { rows: [] }
+        .Logs { id } => .Logs { id: id.clone(), text: "" }
+        .Files { id, path } => .Files { id: id.clone(), path: path.clone(), rows: [] }
+        .Setup { id } => .Setup { setup: Setup { id: id.clone() } }
+        .Look { edits, .. } => .Found { edits, rows: [] }
+        .Inspect { image } => .Inspected { image: image.clone(), defaults: Defaults {} }
+        .Change { input, label } => .Changed { input: input.clone(), label: label.clone() }
+    }
+}
+
+// Keep dispatched jobs in the outbox until their simulated worker replies.
+// Count them independently of the flags that the window uses.
+priv fn tracks_jobs(app: App) -> bool {
+    let jobs = app.outbox
+    let busy: Vec<str> = []
+    for job in jobs {
+        match job {
+            .Look { edits, .. } => if app.finder.active != .Some(edits) { return false }
+            .Change { input: .Lifecycle { id, .. }, .. } => busy.push(id.clone())
+            .Change { input: .Delete { names, .. }, .. } => for name in names { busy.push(name.clone()) }
+            _ => {}
+        }
+    }
+    app.busy == busy &&
+        app.reading == jobs.count({ job => job.lane() == .Read }) &&
+        app.volume_refreshes == jobs.count({ job => job is .Volumes }) &&
+        app.starting == jobs.count({ job => job is .Change { input: .Run { .. }, .. } }) &&
+        app.copying == jobs.count({ job => job is .Change { input: .Save { .. } | .Add { .. }, .. } }) &&
+        jobs.count({ job => job is .Logs { .. } }) == (if app.tailing { 1 } else { 0 }) &&
+        jobs.count({ job => job is .Inspect { .. } }) == (if app.inspecting { 1 } else { 0 }) &&
+        jobs.count({ job => job is .Look { .. } }) == (if app.finder.active is .Some(_) { 1 } else { 0 }) &&
+        jobs.count({ job => job is .Stats }) == (if app.metering { 1 } else { 0 })
+}
+
+priv struct JobUI { app: App = App { demo: false } }
+
+impl verify.Sut<Workload, Finish> for JobUI {
+    fn reset(mut t: Self) {
+        let s = App { demo: false, loaded: true, rows: job_rows() }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        update(mut s, .Act { op: "stop", id: "worker", name: "worker" }, mut cmds)
+        update(mut s, .Ask { dialog: .Remove { page: .Containers, items: s.unused() } }, mut cmds)
+        update(mut s, .Confirm { serial: s.confirmation }, mut cmds)
+        update(mut s, .Sample, mut cmds)
+        // Six reads: containers, volumes, logs, files, setup and the picker's images.
+        update(mut s, .Show { page: .Volumes }, mut cmds)
+        for tab in [Tab.Logs, .Files, .Details] { update(mut s, .Select { id: "db", tab }, mut cmds) }
+        let save = Pick.SaveFile { id: "db", path: "/note" }
+        update(mut s, .Picked { pick: save, paths: ["C:\\note"] }, mut cmds)
+        let add = Pick.Add { id: "db", path: "/", folder: false }
+        update(mut s, .Picked { pick: add, paths: ["C:\\new"] }, mut cmds)
+        update(mut s, .Confirm { serial: s.confirmation }, mut cmds)
+        update(mut s, .Ask { dialog: .Run }, mut cmds)
+        s.form.image.set("nginx")
+        update(mut s, .Submit, mut cmds)
+        update(mut s, .RunImage { image: "redis" }, mut cmds)
+        update(mut s, .Find, mut cmds)
+        s.finder.query.set("node")
+        update(mut s, .LookIn { source: .Hub }, mut cmds)
+        t.app = move s
+    }
+
+    fn apply(mut t: Self, a: Finish) fails { verify.Refused } {
+        let ix = t.app.outbox.find_index({ job => job.lane() == a.lane }) ?? fail verify.Refused {}
+        let job = t.app.outbox.try_remove(ix) ?? fail verify.Refused {}
+        let reply: Reply = if a.failed { .Failed { job, message: "offline" } } else { job_success(job) }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        update(mut t.app, .Arrived { reply }, mut cmds)
+    }
+
+    fn observe(t: Self) -> Workload {
+        let jobs = t.app.outbox
+        Workload {
+            reads: jobs.count({ job => job.lane() == .Read }),
+            quick: jobs.count({ job => job.lane() == .Quick }),
+            slow: jobs.count({ job => job.lane() == .Slow }),
+            web: jobs.count({ job => job.lane() == .Web }),
+            sample: t.app.metering,
+            inconsistent: !tracks_jobs(t.app),
+        }
+    }
+}
+
+test "background jobs release only their own busy state on success and failure" {
+    let spec = verify.spec<Jobs, Workload, Finish>(Jobs {})
+    let space = spec.explore(verify.ExploreOptions { name: "background jobs" })
+    assert space.states_len() == 630
+    assert space.generated_edges() == 4278
+    let ui = JobUI {}
+    spec.conform(space, mut ui, verify.ConformOptions { name: "background jobs" })
+}

@@ -21,6 +21,10 @@ Blood’s `verify` library explores every reachable state in each finite model. 
 
 [The terminal model](../src/terminal_tests.blood) checks 17 states across two shell sessions. It replays window events and feeds the resulting orders to a simulated worker. Switching tabs keeps a live shell. Closing the panel, switching containers or seeing a stopped or missing container must release it. Late exit and reopen messages from the previous session cannot affect the new one.
 
+## Background jobs
+
+[The jobs model](../src/job_tests.blood) starts 14 jobs across five worker queues. Each worker processes its queue in order, but any worker can finish next. The model checks 630 states and 4,278 transitions, including success and failure. It compares the window’s busy indicators with the jobs still pending, including any refreshes added by a reply.
+
 ## Scope
 
-The models check Pulse’s decisions for the events and data described here. They cannot establish what happens outside Pulse after it queues a command, such as a container restarting before WSLC executes a removal. The terminal check ends at the close order. A live container can ignore a hangup signal.
+The models check Pulse’s decisions for the events and data described here. They cannot establish what happens outside Pulse after it queues a command, such as a container restarting before WSLC executes a removal. The terminal check ends at the close order. A process inside a container can ignore a hangup signal.
