@@ -11,7 +11,7 @@ Pulse is a small native Windows app for [WSL containers](https://learn.microsoft
 - Blood’s [native UI library](https://blood-lang.org/#ui) draws the container list, live graphs and embedded terminal.
 - [Structured concurrency](https://blood-lang.org/#concurrency) lets you keep using the terminal while Pulse downloads an image or refreshes container stats.
 - [Typed effects](https://blood-lang.org/#effects) let the same interface switch between real WSL containers and an in-memory demo.
-- [Model checking](#model-checking) tests what happens when the container list changes while you confirm a cleanup.
+- [Model checking](#model-checking) tests what happens when containers or volumes change while you confirm a cleanup.
 
 > **Engineering sample only.** Pulse is provided as is, without warranty of any kind. Use it at your own risk.
 
@@ -184,9 +184,10 @@ mise run build     # optimized pulse.exe
 
 ### Model checking
 
-`mise run check` runs the [container cleanup model](src/cleanup_tests.blood) with Blood’s `verify` library. It checks all 256 combinations of two containers’ states (running, exited, created or missing) when the dialog opens and when you confirm.
+`mise run check` uses Blood’s `verify` library to explore every reachable state in two small models. Both check which removals Pulse queues without calling WSLC.
 
-The model caught a bug where Pulse could still queue removal after a container restarted. Pulse now cancels the whole batch if the latest refresh shows a selected container running or missing. The check covers what Pulse queues. It never calls WSLC.
+- [Container cleanup](src/cleanup_tests.blood) checks 256 combinations of two containers’ states at selection and confirmation. It caught a bug where Pulse could still queue removal after a container restarted. Pulse now cancels the batch if a selected container is running or missing.
+- [Volume deletion](src/volume_tests.blood) checks 17 refresh states for both single and bulk removal. Pulse requires both lists to load successfully and cancels removal if a selected volume disappears or any container uses it, even a stopped one.
 
 ## 4. What mise provides
 

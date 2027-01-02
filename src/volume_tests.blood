@@ -1,0 +1,145 @@
+namespace pulse
+
+// The read lane answers containers first, then volumes. "backup" stays free so
+// a change to "data" tests whether Pulse would remove only part of a batch.
+@derive(Copy, Eq, Hash, Show)
+priv enum Mounts { Free, Running, Stopped, Failed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VolumeList { Present, Missing, Failed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum VolumeRefresh {
+    Pending
+    Containers(Mounts)
+    Complete { mounts: Mounts, list: VolumeList }
+}
+
+@derive(Copy)
+priv struct VolumeDeletion { single: bool }
+
+priv fn volume_page() -> App {
+    App {
+        demo: false, page: .Volumes, loaded: true, volumes_loaded: true,
+        volumes: [Volume { name: "backup" }, Volume { name: "data" }],
+    }
+}
+
+priv fn mount_reply(mounts: Mounts) -> Reply {
+    match mounts {
+        .Failed => .Failed { job: .Containers, message: "Cannot read containers" }
+        .Free => .Containers { rows: [] }
+        .Running | .Stopped => .Containers { rows: [Container {
+            id: "db", name: "db", image: "test", mounts: "other, data",
+            state: if mounts == .Running { "running" } else { "exited" },
+        }] }
+    }
+}
+
+priv fn volume_reply(list: VolumeList) -> Reply {
+    match list {
+        .Failed => .Failed { job: .Volumes, message: "Cannot read volumes" }
+        .Missing => .Volumes { rows: [Volume { name: "backup" }] }
+        .Present => .Volumes { rows: [Volume { name: "backup" }, Volume { name: "data" }] }
+    }
+}
+
+impl verify.Model<VolumeRefresh, VolumeRefresh> for VolumeDeletion {
+    fn init(_m: Self, mut out: Vec<VolumeRefresh>) { out.push(.Pending) }
+
+    fn actions(_m: Self, s: VolumeRefresh, mut out: Vec<VolumeRefresh>) {
+        match s {
+            .Pending => for mounts in [Mounts.Free, .Running, .Stopped, .Failed] {
+                out.push(.Containers(mounts))
+            }
+            .Containers(mounts) => for list in [VolumeList.Present, .Missing, .Failed] {
+                out.push(.Complete { mounts, list })
+            }
+            .Complete { .. } => {}
+        }
+    }
+
+    fn step(_m: Self, _s: VolumeRefresh, next: VolumeRefresh) -> Option<VolumeRefresh> {
+        .Some(next)
+    }
+
+    fn check(m: Self, s: VolumeRefresh, mut broken: Vec<verify.FailureId>) {
+        let app = volume_page()
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        let items: Vec<Item> = if m.single { [Item { id: "data", label: "data" }] } else { app.unused() }
+        let selected: Vec<str> = if m.single { ["data"] } else { ["backup", "data"] }
+        update(mut app, .Ask { dialog: .Remove { page: .Volumes, items } }, mut cmds)
+        app.refresh()
+        app.outbox.clear()
+        match s {
+            .Pending => {}
+            .Containers(mounts) => update(mut app, .Arrived { reply: mount_reply(mounts) }, mut cmds)
+            .Complete { mounts, list } => {
+                update(mut app, .Arrived { reply: mount_reply(mounts) }, mut cmds)
+                update(mut app, .Arrived { reply: volume_reply(list) }, mut cmds)
+            }
+        }
+
+        let expected: Vec<str> = match s {
+            .Complete { mounts: .Failed, .. } | .Complete { list: .Failed, .. } => []
+            .Complete { mounts: .Free, list: .Present } => ["backup", "data"]
+            .Complete { .. } => ["backup"]
+            _ => []
+        }
+        if app.unused().map({ item => item.id.clone() }) != expected {
+            broken.push(verify.FailureId.invariant("select", .Custom("wrong unused volumes at $s")))
+        }
+        let .Remove { page, items } = app.dialog else {
+            broken.push(verify.FailureId.invariant("refresh", .Custom("lost dialog")))
+            return
+        }
+        update(mut app, .Delete { page, items: items.clone() }, mut cmds)
+        if !expected.contains("data") {
+            if !app.outbox.is_empty() || !app.busy.is_empty() {
+                broken.push(verify.FailureId.invariant("confirm", .Custom("unsafe volume deletion at $s")))
+            }
+        } else if !(app.outbox.len() == 1 &&
+            app.outbox[0] is .Change { input: .Delete { page: .Volumes, names }, .. } && names == selected) {
+            broken.push(verify.FailureId.invariant("confirm", .Custom("wrong volume batch at $s")))
+        }
+    }
+}
+
+test "volume deletion needs both fresh lists and no mounts" {
+    for single in [true, false] {
+        let spec = verify.spec<VolumeDeletion, VolumeRefresh, VolumeRefresh>(VolumeDeletion { single })
+        let name = if single { "single volume" } else { "volume batch" }
+        let space = spec.explore(verify.ExploreOptions { name })
+        // One pending state, four container outcomes, then three volume outcomes for each.
+        assert space.states_len() == 17
+    }
+}
+
+test "volume removal waits for the last refresh and recovers after a failed lookup" {
+    let app = volume_page()
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    let page = ui.key("root").child("page")
+    let remove = page.child("rows").child("data").child("actions").child("remove")
+    let clean = page.child("tools").child("clean")
+    assert shows(app, remove) && shows(app, clean)
+
+    app.refresh()
+    assert app.outbox.len() == 2 && app.outbox[0] is .Containers && app.outbox[1] is .Volumes
+    app.refresh()
+    app.outbox.clear()
+    update(mut app, .Arrived { reply: mount_reply(.Free) }, mut cmds)
+    update(mut app, .Arrived { reply: volume_reply(.Present) }, mut cmds)
+    assert !shows(app, remove) && !shows(app, clean)
+
+    update(mut app, .Arrived { reply: mount_reply(.Failed) }, mut cmds)
+    update(mut app, .Arrived { reply: volume_reply(.Present) }, mut cmds)
+    assert app.error == "Cannot read containers"
+    assert !shows(app, remove) && !shows(app, clean)
+
+    app.refresh()
+    app.outbox.clear()
+    update(mut app, .Arrived { reply: mount_reply(.Stopped) }, mut cmds)
+    update(mut app, .Arrived { reply: volume_reply(.Present) }, mut cmds)
+    assert app.error.is_empty() && !shows(app, remove) && shows(app, clean)
+    assert app.unused().map({ item => item.id.clone() }) == ["backup"]
+}

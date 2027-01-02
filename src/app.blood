@@ -137,6 +137,9 @@ priv struct App {
     loaded: bool = false
     images_loaded: bool = false
     volumes_loaded: bool = false
+    // Each volume refresh queues a container read followed by a volume read.
+    volume_refreshes: u64 = 0
+    volume_check_failed: bool = false
     error: str = ""
     selected: str = ""
     log: str = ""
@@ -228,6 +231,7 @@ pub fn App.refresh(mut s: App) {
         .Images => s.push(.Images)
         // Containers say which volumes are in use.
         .Volumes => {
+            s.volume_refreshes += 1
             s.push(.Containers)
             s.push(.Volumes)
         }
@@ -374,6 +378,11 @@ pub fn App.volume_users(s: App, volume: str) -> Vec<str> {
     move names
 }
 
+// Cached rows stay visible during a refresh, but cannot authorize deletion.
+pub fn App.volume_lists_ready(s: App) -> bool {
+    s.loaded && s.volumes_loaded && s.volume_refreshes == 0 && !s.volume_check_failed
+}
+
 // What the page's clean-up button removes: nothing that is running or in use.
 pub fn App.unused(s: App) -> Vec<Item> {
     match s.page {
@@ -383,8 +392,7 @@ pub fn App.unused(s: App) -> Vec<Item> {
         .Images => s.images
             .filter({ image => image.containers == "0" })
             .map({ image => image.item() })
-        // Without a fresh container list every volume would look unused.
-        .Volumes => if !s.loaded { [] } else {
+        .Volumes => if !s.volume_lists_ready() { [] } else {
             s.volumes
                 .filter({ volume => s.volume_users(volume.name).is_empty() })
                 .map({ volume => Item { id: volume.name.clone(), label: volume.label() } })
@@ -451,11 +459,15 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
         _ => true
     }
     if read && s.reading > 0 { s.reading -= 1 }
+    if (reply is .Volumes { .. } || reply is .Failed { job: .Volumes, .. }) && s.volume_refreshes > 0 {
+        s.volume_refreshes -= 1
+    }
     match move reply {
         .Containers { rows } => {
             let was_running = s.running(s.selected)
             s.rows = move rows
             s.loaded = true
+            s.volume_check_failed = false
             s.error = ""
             let gone = !s.selected.is_empty() && !s.rows.any { row => row.id == s.selected }
             if gone {
@@ -473,7 +485,8 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
         .Volumes { rows } => {
             s.volumes = move rows
             s.volumes_loaded = true
-            s.error = ""
+            // A successful volume listing cannot clear a failed container lookup.
+            if !s.volume_check_failed { s.error = "" }
         }
         .Stats { rows } => {
             s.metering = false
@@ -508,7 +521,11 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
         .Failed { job, message } => {
             match job {
                 // The list keeps its last good rows and explains why they are stale.
-                .Containers | .Images | .Volumes => s.error = message.clone()
+                .Containers | .Volumes => {
+                    s.volume_check_failed = true
+                    s.error = message.clone()
+                }
+                .Images => s.error = message.clone()
                 // CPU and memory are extras. The next sample tries again.
                 .Stats => s.metering = false
                 .Logs { id } => {
@@ -807,7 +824,19 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Delete { page, items } => {
             s.dialog = .Closed
             // A refresh can arrive while the removal dialog is open. Check the
-            // whole selection before marking any container busy.
+            // whole selection before marking any item busy.
+            if page == .Volumes {
+                if !s.volume_lists_ready() {
+                    s.notify(mut cmds, "Could not check volume usage. Nothing was removed. Refresh and try again.", .Info)
+                    return
+                }
+                for item in items {
+                    if !s.volumes.any({ volume => volume.name == item.id }) || !s.volume_users(item.id).is_empty() {
+                        s.notify(mut cmds, "Volume usage changed. Nothing was removed.", .Info)
+                        return
+                    }
+                }
+            }
             if page == .Containers {
                 for item in items {
                     if !s.rows.any({ row => row.id == item.id && row.state != "running" }) {
