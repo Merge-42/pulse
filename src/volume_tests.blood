@@ -69,6 +69,7 @@ impl verify.Model<VolumeRefresh, VolumeRefresh> for VolumeDeletion {
         let items: Vec<Item> = if m.single { [Item { id: "data", label: "data" }] } else { app.unused() }
         let selected: Vec<str> = if m.single { ["data"] } else { ["backup", "data"] }
         update(mut app, .Ask { dialog: .Remove { page: .Volumes, items } }, mut cmds)
+        let serial = app.confirmation
         app.refresh()
         app.outbox.clear()
         match s {
@@ -89,11 +90,11 @@ impl verify.Model<VolumeRefresh, VolumeRefresh> for VolumeDeletion {
         if app.unused().map({ item => item.id.clone() }) != expected {
             broken.push(verify.FailureId.invariant("select", .Custom("wrong unused volumes at $s")))
         }
-        let .Remove { page, items } = app.dialog else {
+        if !(app.dialog is .Remove { .. }) {
             broken.push(verify.FailureId.invariant("refresh", .Custom("lost dialog")))
             return
         }
-        update(mut app, .Delete { page, items: items.clone() }, mut cmds)
+        update(mut app, .Confirm { serial }, mut cmds)
         if !expected.contains("data") {
             if !app.outbox.is_empty() || !app.busy.is_empty() {
                 broken.push(verify.FailureId.invariant("confirm", .Custom("unsafe volume deletion at $s")))

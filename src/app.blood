@@ -13,7 +13,7 @@ priv enum Dialog {
     Run
     Find
     Remove { page: Page, items: Vec<Item> }
-    Replace { input: Change, names: Vec<str> }
+    Replace { id: str, path: str, sources: Vec<str>, names: Vec<str> }
 }
 
 // Work for the background lanes. The window thread never waits for wslc.exe.
@@ -85,11 +85,10 @@ priv enum Msg {
     Take { name: str }
     Submit
     Act { op: str, id: str, name: str }
-    Delete { page: Page, items: Vec<Item> }
+    Confirm { serial: u64 }
     Open { path: str }
     Choose { pick: Pick }
     Picked { pick: Pick, paths: Vec<str> }
-    Copying { input: Change }
     Browse { port: str }
     Unopened { what: str }
     Fitted { fit: Fit }
@@ -154,6 +153,7 @@ priv struct App {
     terms: u64 = 0
     fit: Option<Fit> = .None
     dialog: Dialog = .Closed
+    confirmation: u64 = 0
     form: Form = Form {}
     finder: Finder = Finder {}
     // Counts edits of the image box, so its image is looked up once typing pauses.
@@ -555,6 +555,12 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+// A button belongs to one opening, even when the same request is reopened.
+priv fn App.ask(mut s: App, move dialog: Dialog) {
+    s.confirmation += 1
+    s.dialog = move dialog
+}
+
 priv fn App.transfer(mut s: App, move input: Change) {
     let label = match input {
         .Save { path, .. } => base_name(path)
@@ -572,17 +578,28 @@ priv fn App.picked(mut s: App, pick: Pick, paths: Vec<str>) {
         .Mount { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].source.set(paths[0]) } }
         .SaveFile { id, path } => s.transfer(.Save { id: id.clone(), path: path.clone(), folder: false, target: paths[0].clone() })
         .SaveFolder { id, path } => s.transfer(.Save { id: id.clone(), path: path.clone(), folder: true, target: paths[0].clone() })
-        .Add { id, path, .. } => {
-            let clashes: Vec<str> = []
-            if id == s.selected && path == s.folder.path {
-                for source in paths {
-                    let name = base_name(source)
-                    if s.folder.rows.any({ entry => entry.name == name }) { clashes.push(name) }
-                }
-            }
-            let input = Change.Add { id: id.clone(), sources: paths.clone(), path: path.clone() }
-            if clashes.is_empty() { s.transfer(move input) } else { s.dialog = .Replace { input, names: clashes } }
+        .Add { id, path, .. } => s.add_files(id, path, paths, [])
+    }
+}
+
+// Recheck at confirmation. A refresh may have revealed more conflicts since
+// the picker closed. An incomplete listing cannot rule out any of the names.
+priv fn App.add_files(mut s: App, id: str, path: str, sources: Vec<str>, approved: Vec<str>) {
+    if id != s.selected || path != s.folder.path { return }
+    let uncertain = !s.folder.ready || !s.folder.error.is_empty() || s.copying > 0
+    let clashes: Vec<str> = []
+    let seen: Vec<str> = []
+    for source in sources {
+        let name = base_name(source)
+        if uncertain || seen.contains(name) || s.folder.rows.any({ entry => entry.name == name }) {
+            if !clashes.contains(name) { clashes.push(name.clone()) }
         }
+        seen.push(move name)
+    }
+    if clashes.any({ name => !approved.contains(name) }) {
+        s.ask(.Replace { id: id.clone(), path: path.clone(), sources: sources.clone(), names: clashes })
+    } else {
+        s.transfer(.Add { id: id.clone(), path: path.clone(), sources: sources.clone() })
     }
 }
 
@@ -770,7 +787,7 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Close => s.close_inspector()
         .Ask { dialog } => {
             let run = dialog is .Run
-            s.dialog = move dialog
+            s.ask(move dialog)
             s.form.error = ""
             s.form.run_next = false
             if run { cmds.focus(IMAGE_ID) }
@@ -821,8 +838,15 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.busy.push(id.clone())
             s.push(.Change { input: .Lifecycle { op, id }, label: name })
         }
-        .Delete { page, items } => {
-            s.dialog = .Closed
+        .Confirm { serial } => {
+            if serial != s.confirmation { return }
+            if !(s.dialog is .Remove { .. } || s.dialog is .Replace { .. }) { return }
+            let pending = std.mem.replace<Dialog>(mut s.dialog, .Closed)
+            if pending is .Replace { id, path, sources, names } {
+                s.add_files(id, path, sources, names)
+                return
+            }
+            let .Remove { page, items } = pending else { return }
             // A refresh can arrive while the removal dialog is open. Check the
             // whole selection before marking any item busy.
             if page == .Volumes {
@@ -864,7 +888,6 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Picked { pick, paths } => s.picked(pick, paths)
-        .Copying { input } => s.transfer(move input)
         .Browse { port } => {
             if s.demo {
                 s.notify(mut cmds, "Port $port is simulated. Real containers open in your browser.", .Info)

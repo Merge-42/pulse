@@ -11,7 +11,7 @@ Pulse is a small native Windows app for [WSL containers](https://learn.microsoft
 - Blood’s [native UI library](https://blood-lang.org/#ui) draws the container list, live graphs and embedded terminal.
 - [Structured concurrency](https://blood-lang.org/#concurrency) lets you keep using the terminal while Pulse downloads an image or refreshes container stats.
 - [Typed effects](https://blood-lang.org/#effects) let the same interface switch between real WSL containers and an in-memory demo.
-- [Model checking](#model-checking) tests what happens when containers or volumes change while you confirm a cleanup.
+- [Model checking](#model-checking) tests cleanup and confirmation dialogs, including late replies and repeated clicks.
 
 > **Engineering sample only.** Pulse is provided as is, without warranty of any kind. Use it at your own risk.
 
@@ -184,10 +184,11 @@ mise run build     # optimized pulse.exe
 
 ### Model checking
 
-`mise run check` uses Blood’s `verify` library to explore every reachable state in two small models. Both check which removals Pulse queues without calling WSLC.
+`mise run check` uses Blood’s `verify` library to explore every reachable state in three small models. They check what Pulse queues without calling WSLC.
 
 - [Container cleanup](src/cleanup_tests.blood) checks 256 combinations of two containers’ states at selection and confirmation. It caught a bug where Pulse could still queue removal after a container restarted. Pulse now cancels the batch if a selected container is running or missing.
 - [Volume deletion](src/volume_tests.blood) checks 17 refresh states for both single and bulk removal. Pulse requires both lists to load successfully and cancels removal if a selected volume disappears or any container uses it, even a stopped one.
+- [Confirmation dialogs](src/confirmation_tests.blood) replays button clicks across all 16 pairs of container, image, volume and file replacement prompts. A click can approve its own dialog only once, even if you cancel and reopen the same request.
 
 ## 4. What mise provides
 

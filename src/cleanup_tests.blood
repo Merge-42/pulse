@@ -62,12 +62,13 @@ impl verify.Model<CleanupState, CleanupRows> for ContainerCleanup {
         }
         if items.is_empty() { return }
         update(mut app, .Ask { dialog: .Remove { page: .Containers, items } }, mut cmds)
+        let serial = app.confirmation
         update(mut app, .Arrived { reply: .Containers { rows: s.latest.rows() } }, mut cmds)
-        let .Remove { page, items } = app.dialog else {
+        if !(app.dialog is .Remove { .. }) {
             broken.push(verify.FailureId.invariant("refresh", .Custom("lost dialog")))
             return
         }
-        update(mut app, .Delete { page, items: items.clone() }, mut cmds)
+        update(mut app, .Confirm { serial }, mut cmds)
         let change = "(${s.opened.a}, ${s.opened.b}) -> (${s.latest.a}, ${s.latest.b})"
         let eligible = s.latest.eligible()
         if expected.any({ id => !eligible.contains(id) }) {

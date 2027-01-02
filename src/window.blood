@@ -139,8 +139,8 @@ priv fn view(s: App, mut v: ui.View<Msg>) {
             .Closed => {}
             .Run => run_dialog(s, look, mut v)
             .Find => find_dialog(s, look, mut v)
-            .Remove { page, items } => remove_dialog(page, items, look, mut v)
-            .Replace { input, names } => replace_dialog(input, names, look, mut v)
+            .Remove { page, items } => remove_dialog(page, items, s.confirmation, look, mut v)
+            .Replace { names, .. } => replace_dialog(names, s.confirmation, look, mut v)
         }
     }
     v.key(.Char { ch: '/' }, ui.Mods {}, .Search)
