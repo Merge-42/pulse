@@ -219,7 +219,7 @@ priv fn confirm(mut v: ui.View<Msg>, look: Look, key: str, title: str, detail: s
     }
 }
 
-// The listed items are exactly what gets removed, even if more become unused meanwhile.
+// Keep the original selection even if more items become unused before confirmation.
 priv fn remove_dialog(page: Page, items: Vec<Item>, look: Look, mut v: ui.View<Msg>) {
     let one = items.len() == 1
     let title = if one { "Remove ${items[0].label}?" } else { "Remove ${count_of(items.len(), page)}?" }

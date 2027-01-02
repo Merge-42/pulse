@@ -1,0 +1,92 @@
+namespace pulse
+
+// Two IDs cover single removals and mixed batches. An empty state means the ID
+// disappeared. Refreshes can change either container while the dialog is open.
+@derive(Eq, Hash)
+priv struct CleanupRows { a: str, b: str }
+
+@derive(Eq, Hash)
+priv struct CleanupState { opened: CleanupRows, latest: CleanupRows }
+
+@derive(Copy)
+priv struct ContainerCleanup {}
+
+priv fn cleanup_states() -> Vec<str> { ["running", "exited", "created", ""] }
+
+priv fn CleanupRows.rows(pair: CleanupRows) -> Vec<Container> {
+    let rows: Vec<Container> = []
+    for (id, state) in [("a", pair.a.clone()), ("b", pair.b.clone())] {
+        if !state.is_empty() {
+            rows.push(Container { id: id.clone(), name: id.clone(), image: "test", state: state.clone() })
+        }
+    }
+    move rows
+}
+
+priv fn CleanupRows.eligible(pair: CleanupRows) -> Vec<str> {
+    let ids: Vec<str> = []
+    if pair.a == "exited" || pair.a == "created" { ids.push("a") }
+    if pair.b == "exited" || pair.b == "created" { ids.push("b") }
+    move ids
+}
+
+impl verify.Model<CleanupState, CleanupRows> for ContainerCleanup {
+    fn init(_m: Self, mut out: Vec<CleanupState>) {
+        for a in cleanup_states() {
+            for b in cleanup_states() {
+                let pair = CleanupRows { a: a.clone(), b: b.clone() }
+                out.push(CleanupState { opened: pair.clone(), latest: move pair })
+            }
+        }
+    }
+
+    fn actions(_m: Self, s: CleanupState, mut out: Vec<CleanupRows>) {
+        for state in cleanup_states() {
+            out.push(CleanupRows { a: state.clone(), b: s.latest.b.clone() })
+            out.push(CleanupRows { a: s.latest.a.clone(), b: state.clone() })
+        }
+    }
+
+    fn step(_m: Self, s: CleanupState, next: CleanupRows) -> Option<CleanupState> {
+        .Some(CleanupState { opened: s.opened.clone(), latest: next.clone() })
+    }
+
+    fn check(_m: Self, s: CleanupState, mut broken: Vec<verify.FailureId>) {
+        let app = App { demo: false, loaded: true, rows: s.opened.rows() }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        let items = app.unused()
+        let expected = s.opened.eligible()
+        if items.map({ item => item.id.clone() }) != expected {
+            broken.push(verify.FailureId.invariant("select", .Custom("wrong cleanup candidates")))
+            return
+        }
+        if items.is_empty() { return }
+        update(mut app, .Ask { dialog: .Remove { page: .Containers, items } }, mut cmds)
+        update(mut app, .Arrived { reply: .Containers { rows: s.latest.rows() } }, mut cmds)
+        let .Remove { page, items } = app.dialog else {
+            broken.push(verify.FailureId.invariant("refresh", .Custom("lost dialog")))
+            return
+        }
+        update(mut app, .Delete { page, items: items.clone() }, mut cmds)
+        let change = "(${s.opened.a}, ${s.opened.b}) -> (${s.latest.a}, ${s.latest.b})"
+        let eligible = s.latest.eligible()
+        if expected.any({ id => !eligible.contains(id) }) {
+            if !app.outbox.is_empty() || !app.busy.is_empty() {
+                broken.push(verify.FailureId.invariant("confirm", .Custom("stale cleanup batch $change")))
+            }
+            return
+        }
+        let exact = app.outbox.len() == 1 &&
+            app.outbox[0] is .Change { input: .Delete { page: .Containers, names }, .. } && names == expected
+        if !exact {
+            broken.push(verify.FailureId.invariant("confirm", .Custom("wrong cleanup batch $change")))
+        }
+    }
+}
+
+test "container cleanup rechecks the selected IDs after a refresh" {
+    let spec = verify.spec<ContainerCleanup, CleanupState, CleanupRows>(ContainerCleanup {})
+    let space = spec.explore(verify.ExploreOptions { name: "container cleanup" })
+    // Four states per ID, for two IDs at opening and again at confirmation.
+    assert space.states_len() == 256
+}

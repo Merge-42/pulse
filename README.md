@@ -11,6 +11,7 @@ Pulse is a small native Windows app for [WSL containers](https://learn.microsoft
 - Blood’s [native UI library](https://blood-lang.org/#ui) draws the container list, live graphs and embedded terminal.
 - [Structured concurrency](https://blood-lang.org/#concurrency) lets you keep using the terminal while Pulse downloads an image or refreshes container stats.
 - [Typed effects](https://blood-lang.org/#effects) let the same interface switch between real WSL containers and an in-memory demo.
+- [Model checking](#model-checking) tests what happens when the container list changes while you confirm a cleanup.
 
 > **Engineering sample only.** Pulse is provided as is, without warranty of any kind. Use it at your own risk.
 
@@ -180,6 +181,12 @@ For a first edit, change a sample row in `src/demo.blood` and run `mise run demo
 mise run check     # blood check, blood test, blood lint (runs in WSL)
 mise run build     # optimized pulse.exe
 ```
+
+### Model checking
+
+`mise run check` runs the [container cleanup model](src/cleanup_tests.blood) with Blood’s `verify` library. It checks all 256 combinations of two containers’ states (running, exited, created or missing) when the dialog opens and when you confirm.
+
+The model caught a bug where Pulse could still queue removal after a container restarted. Pulse now cancels the whole batch if the latest refresh shows a selected container running or missing. The check covers what Pulse queues. It never calls WSLC.
 
 ## 4. What mise provides
 

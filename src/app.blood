@@ -806,6 +806,16 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Delete { page, items } => {
             s.dialog = .Closed
+            // A refresh can arrive while the removal dialog is open. Check the
+            // whole selection before marking any container busy.
+            if page == .Containers {
+                for item in items {
+                    if !s.rows.any({ row => row.id == item.id && row.state != "running" }) {
+                        s.notify(mut cmds, "The container list changed. Nothing was removed.", .Info)
+                        return
+                    }
+                }
+            }
             let names: Vec<str> = []
             for item in items {
                 if s.busy.contains(item.id) { continue }

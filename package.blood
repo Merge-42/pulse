@@ -31,4 +31,5 @@ Package {
         windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
     }
     toolchain: "0.0.30"
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }
