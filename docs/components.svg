@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="898" viewBox="0 0 840 898"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Pulse component diagram</title>
+  <desc id="desc">Start at main.blood. The window calls view and update and dispatches work to five Engine lanes and one Shells task. The tasks depend on shareable Blood services. At startup, main provides either both live layers or both demo layers. All filenames are relative to src.</desc>
+  <style>
+    text { fill: #18283b; font: 16px "Adwaita Sans", "Segoe UI", Arial, sans-serif }
+    .center { text-anchor: middle }
+    .name { font-size: 19px; font-weight: 650 }
+    .code, .file { font: 15px "Adwaita Mono", Consolas, monospace }
+    .file { fill: #405166 }
+    .label { fill: #45576a; font-size: 15px }
+    .box, .head { stroke: #8496a9; stroke-width: 1.3 }
+    .box { fill: white }
+    .head { fill: #eef2f7 }
+    .ui { fill: #fff0f3; stroke: #b64866 }
+    .engine { fill: #ebf2ff; stroke: #4474c7 }
+    .shell { fill: #e2f6ef; stroke: #228570 }
+    .edge, .requires, .realizes { fill: none; stroke: #40536b; stroke-width: 1.7; marker-end: url(#arrow) }
+    .requires, .realizes { stroke-dasharray: 6 4 }
+    .realizes { marker-end: url(#triangle) }
+  </style>
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="14" refX="10" refY="7" orient="auto">
+      <path d="M1 1 10 7 1 13" stroke="#40536b" stroke-width="1.8" fill="none"/>
+    </marker>
+    <marker id="triangle" markerUnits="userSpaceOnUse" markerWidth="16" markerHeight="16" refX="14" refY="8" orient="auto">
+      <path d="M1 1 14 8 1 15Z" stroke="#40536b" stroke-width="1.6" fill="white"/>
+    </marker>
+    <g id="component" stroke="#435268" stroke-width="1.5" fill="white">
+      <path d="M5 0H21V19H5Z"/>
+      <path d="M0 4H10V8H0ZM0 11H10V15H0Z"/>
+    </g>
+  </defs>
+  <rect width="840" height="898" fill="#fff"/>
+
+  <!-- UI callbacks on the window thread -->
+  <g transform="translate(18 18)">
+    <rect class="box" width="342" height="165"/>
+    <rect class="head ui" width="342" height="40"/>
+    <use href="#component" x="304" y="10"/>
+    <text class="name" x="15" y="27">Native views</text>
+    <text class="file" x="15" y="62">window.blood</text><text class="code" x="175" y="62">view(App)</text>
+    <text class="file" x="15" y="84">inspector.blood</text><text x="175" y="84">Container tabs</text>
+    <text class="file" x="15" y="106">graphs.blood</text><text x="175" y="106">Usage graphs</text>
+    <text class="file" x="15" y="128">dialogs.blood</text><text x="175" y="128">Forms and prompts</text>
+    <text class="file" x="15" y="150">finder.blood</text><text x="175" y="150">Image picker</text>
+  </g>
+  <g transform="translate(480 18)">
+    <rect class="box" width="342" height="165"/>
+    <rect class="head ui" width="342" height="40"/>
+    <use href="#component" x="304" y="10"/>
+    <text class="name" x="15" y="27">Application state</text>
+    <text class="file" x="15" y="62">app.blood</text><text class="code" x="167" y="62">App, Msg, update</text>
+    <text class="file" x="15" y="84">form.blood</text><text x="167" y="84">Run settings</text>
+    <text class="file" x="15" y="106">defaults.blood</text><text x="167" y="106">Image defaults</text>
+    <text class="file" x="15" y="128">pane.blood</text><text x="167" y="128">Terminal input</text>
+    <text class="file" x="15" y="150">usage.blood</text><text x="167" y="150">Usage history</text>
+  </g>
+  <g class="center">
+    <path class="edge" d="M361 85H478"/>
+    <text class="code" x="420" y="76">Msg</text>
+    <path class="edge" d="M479 140H362"/>
+    <text class="code" x="420" y="131">App</text>
+  </g>
+  <path class="edge" d="M189 239V185"/>
+  <text class="code" x="202" y="217">view</text>
+  <path class="edge" d="M651 239V185"/>
+  <text class="code" x="664" y="217">update</text>
+
+  <!-- Pulse composition root -->
+  <rect class="box" x="96" y="240" width="648" height="114"/>
+  <rect class="head" x="96" y="240" width="648" height="38"/>
+  <use href="#component" x="707" y="249"/>
+  <text class="name" x="112" y="265">main.blood</text>
+  <text class="label" x="238" y="265">Window thread · ui.app.Runner</text>
+  <text class="code" x="112" y="307">event_loop</text>
+  <text x="239" y="307">Owns App, drains channels and handles desktop actions.</text>
+  <text class="code" x="112" y="333">run_window</text>
+  <text x="239" y="333">Forks six workers in one scope and joins them on exit.</text>
+
+  <path class="edge" d="M146 355V418"/>
+  <text class="code" x="159" y="392">Order</text>
+  <path class="edge" d="M244 419V356"/>
+  <text class="code" x="257" y="392">Reply</text>
+  <path class="edge" d="M496 355V418"/>
+  <text class="code" x="509" y="392">Addressed</text>
+  <path class="edge" d="M624 419V356"/>
+  <text class="code" x="637" y="392">ShellEvent</text>
+
+  <!-- A lane is a task. The service is the interface its code requires. -->
+  <g transform="translate(18 420)">
+    <rect class="box" width="384" height="100"/>
+    <rect class="head engine" width="384" height="37"/>
+    <use href="#component" x="347" y="9"/>
+    <text class="name" x="15" y="25">Job workers</text>
+    <text class="code" x="15" y="62">main.blood:lane → app.blood:perform</text>
+    <text x="15" y="85">Read, Quick, Slow, Web and Meter</text>
+  </g>
+  <g transform="translate(438 420)">
+    <rect class="box" width="384" height="100"/>
+    <rect class="head shell" width="384" height="37"/>
+    <use href="#component" x="347" y="9"/>
+    <text class="name" x="15" y="25">Terminal worker</text>
+    <text class="code" x="15" y="62">main.blood → Shells.attend</text>
+    <text x="15" y="85">One session with a bounded event channel</text>
+  </g>
+  <path class="requires" d="M210 521V572"/>
+  <text class="code" x="224" y="552">needs</text>
+  <path class="requires" d="M630 521V572"/>
+  <text class="code" x="644" y="552">needs</text>
+
+  <g class="center">
+    <rect class="head engine" x="61" y="574" width="298" height="76"/>
+    <text x="210" y="595" class="label">«shareable service»</text>
+    <text x="210" y="618" class="name">Engine</text>
+    <text x="210" y="639" class="file">engine.blood</text>
+    <rect class="head shell" x="481" y="574" width="298" height="76"/>
+    <text x="630" y="595" class="label">«shareable service»</text>
+    <text x="630" y="618" class="name">Shells</text>
+    <text x="630" y="639" class="file">shells.blood</text>
+  </g>
+
+  <!-- Realization arrows point from each layer to its service. -->
+  <path class="realizes" d="M110 697V652"/>
+  <path class="realizes" d="M310 697V652"/>
+  <path class="realizes" d="M530 697V652"/>
+  <path class="realizes" d="M730 697V652"/>
+  <g class="center">
+    <rect class="box" x="18" y="698" width="184" height="129"/>
+    <rect class="head engine" x="18" y="698" width="184" height="36"/>
+    <text class="code" x="110" y="721">Engine.Live</text>
+    <text class="file" x="110" y="754">engine.blood</text>
+    <text class="file" x="110" y="774">registry.blood</text>
+    <text class="file" x="110" y="794">files.blood</text>
+    <text x="110" y="816">WSLC and curl</text>
+    <rect class="box" x="218" y="698" width="184" height="129"/>
+    <rect class="head engine" x="218" y="698" width="184" height="36"/>
+    <text class="code" x="310" y="721">Engine.Demo</text>
+    <text class="file" x="310" y="754">demo.blood</text>
+    <text x="310" y="787">In-memory</text><text x="310" y="807">sandbox</text>
+    <rect class="box" x="438" y="698" width="184" height="129"/>
+    <rect class="head shell" x="438" y="698" width="184" height="36"/>
+    <text class="code" x="530" y="721">Shells.Live</text>
+    <text class="file" x="530" y="754">shells.blood</text>
+    <text x="530" y="787">Windows PTY</text><text x="530" y="807">and wslc exec</text>
+    <rect class="box" x="638" y="698" width="184" height="129"/>
+    <rect class="head shell" x="638" y="698" width="184" height="36"/>
+    <text class="code" x="730" y="721">Shells.Demo</text>
+    <text class="file" x="730" y="754">shells.blood</text>
+    <text x="730" y="787">Simulated</text><text x="730" y="807">prompt</text>
+    <text x="420" y="856">Each layer implements the service above it. At startup, <tspan class="code">main</tspan> selects a pair with <tspan class="code">provide</tspan>.</text>
+    <text class="code" x="420" y="881">Live by default  ·  Demo with --demo</text>
+  </g>
+</svg>
