@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulse architecture · Blood on Windows</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --paper: var(--background, light-dark(#fff, #15171c));
+    --ink: var(--foreground, light-dark(#192234, #f3f5fa));
+    --sub: color-mix(in srgb, var(--ink) 76%, var(--paper));
+    --rule: color-mix(in srgb, var(--ink) 19%, var(--paper));
+    --shade: color-mix(in srgb, var(--ink) 4%, var(--paper));
+    --jobs: light-dark(#2452ba, #96baff);
+    --term: light-dark(#007568, #65deca);
+    --pulse: light-dark(#ce2048, #ff778d);
+  }
+  * { box-sizing: border-box }
+  body { margin: 0; color: var(--ink); font: 14px/1.45 "Adwaita Sans", var(--font-sans, system-ui, sans-serif) }
+  main { max-width: 880px; margin: 16px auto; container-type: inline-size }
+  h1, h2, h3, p, dl, dd { margin: 0 }
+  h1, h2 { font-size: 17px; letter-spacing: -.025em; font-weight: 650 }
+  h3 { font-size: 16px; font-weight: 650 }
+  code, dt { font: 600 .97em var(--font-mono, ui-monospace, Consolas, monospace) }
+  section { border: 1px solid var(--rule); border-radius: var(--radius, 12px); overflow: hidden }
+  header, footer, .group, label { display: flex; align-items: center; gap: 10px }
+  header, footer { padding: 11px 16px; background: var(--shade); color: var(--sub); flex-wrap: wrap }
+  header { border-bottom: 1px solid var(--rule); justify-content: space-between }
+  footer { border-top: 1px solid var(--rule); font-size: 13px; gap: 5px 12px }
+  h1, h2, footer code { color: var(--ink) }
+  header p, label { font-size: 13px }
+  label { gap: 7px; font-weight: 500 }
+  select { font: inherit; background: var(--paper); color: var(--ink); padding: 5px 7px;
+    border: 1px solid var(--rule); border-radius: 6px; cursor: pointer }
+  .loop { display: grid; grid-template-columns: 1fr 21% 1fr; align-items: center;
+    gap: 16px; padding: 18px 16px }
+  .loop p, .worker p, .layer p { color: var(--sub); margin-top: 3px }
+  .mini { width: 42%; max-width: 112px; flex: none }
+  .exchange { display: grid; text-align: center; gap: 6px }
+  .exchange code { color: var(--pulse) }
+  .exchange svg { height: 12px; width: 100%; color: var(--pulse) }
+  .reverse { transform: rotate(180deg) }
+  .pair { display: grid; grid-template-columns: 1fr 1fr }
+  .engine { --accent-path: var(--jobs) }
+  .shell { --accent-path: var(--term) }
+  .channels { display: flex; justify-content: space-evenly; padding: 7px 0 }
+  .channel { display: flex; align-items: center; gap: 10px; color: var(--accent-path) }
+  .channel svg { width: 14px; height: 58px; flex: none }
+  .channel small { display: block; color: var(--sub); font-size: 13px }
+  .channel code { display: block }
+  .worker, .layer { padding: 14px 16px; background: color-mix(in srgb, var(--accent-path) 3%, var(--paper)) }
+  .pair > .shell:not(.channels, .call) { border-left: 1px solid var(--rule) }
+  .worker h3, .layer code, dt, .call { color: var(--accent-path) }
+  .worker h3 { display: flex; align-items: center; gap: 8px; margin-bottom: 9px }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 16px; align-items: baseline }
+  dd { color: var(--sub) }
+  .terminal { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 14px }
+  .terminal svg { color: var(--term); width: 100% }
+  .worker .note { font-size: 13px; margin-top: 10px }
+  .call { display: flex; justify-content: center; align-items: center; gap: 10px; padding: 7px 0 }
+  .call svg { width: 14px; height: 32px }
+  main:not(.focus) .layers > div { display: grid; grid-row: span 2; grid-template-rows: subgrid }
+  .layer + .layer { border-top: 1px dashed var(--rule) }
+  .layer code { font-size: 15px }
+  .focus .only-overview, .focus[data-route="engine"] .shell, .focus[data-route="shell"] .engine,
+  main:not(.focus) .only-trace { display: none }
+  .focus .pair { grid-template-columns: 1fr }
+  .focus .pair > .shell { border: none }
+  .focus .worker { display: grid; grid-template-columns: minmax(130px, 28%) 1fr; gap: 12px }
+  .focus .worker .note { grid-column: 2; margin: 0 }
+  .focus h3 { margin: 0 }
+  .focus .layers > div { display: grid; grid-template-columns: 1fr 1fr }
+  .focus .layer + .layer { border-top: none; border-left: 1px dashed var(--rule) }
+  @container (max-width: 670px) {
+    .mini, .terminal svg { display: none }
+    .terminal { display: block }
+    .channel { gap: 4px }
+    .channels { justify-content: space-around }
+    .channel code, .channel small { font-size: 12px }
+    .loop { gap: 10px; grid-template-columns: 1fr 27% 1fr }
+    .worker, .layer { padding: 12px }
+    dl { gap: 6px 10px }
+  }
+  @container (max-width: 540px) {
+    header, footer { gap: 6px; align-items: flex-start; flex-direction: column; padding: 12px }
+    label { width: 100%; justify-content: space-between }
+    select { flex: 1; min-height: 40px }
+    .loop { font-size: 13px; grid-template-columns: 1fr 1fr; padding: 12px; align-items: start }
+    .exchange { grid-column: 1/-1; grid-row: 2; grid-template-columns: auto 1fr; align-items: center }
+    .exchange svg:last-of-type { grid-row: 2; grid-column: 2 }
+    .channels { flex-direction: column; gap: 7px; align-items: center; padding: 10px 0 }
+    .channel { width: 136px; gap: 6px }
+    .channel svg { height: 34px }
+    .channel code { overflow-wrap: anywhere }
+    .focus .channel { width: auto; max-width: 50% }
+    .focus .channel code { font-size: 11px }
+    .call { gap: 3px; font-size: 11px }
+    .call svg { width: 12px }
+    .worker, .layer { font-size: 13px; padding: 12px 10px }
+    .worker h3, .layer code { font-size: 14px }
+    .worker h3 svg { display: none }
+    dl { grid-template-columns: auto; gap: 0 }
+    dt:not(:first-child) { margin-top: 6px }
+    .terminal svg { display: block; width: 98px; margin: 18px auto }
+    .focus .worker, .focus .layers > div { display: block }
+    .focus .layer + .layer { border-left: none; border-top: 1px dashed var(--rule) }
+    .focus .channels { flex-direction: row }
+    .focus .call { font-size: 14px }
+  }
+  @container (max-width: 354px) {
+    .focus .channel { gap: 3px }
+    .focus .channel svg { width: 11px }
+  }
+  @media print {
+    :root { color-scheme: light }
+    main { margin: 0 }
+    label { display: none }
+    section { break-inside: avoid }
+  }
+</style>
+</head>
+<body>
+<main id="pulse">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <symbol id="down" viewBox="0 0 14 58" preserveAspectRatio="none">
+        <path d="M7 0V56 M1 49L7 56 13 49" fill="none" stroke="currentColor" stroke-width="1.8"
+              vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+      </symbol>
+      <symbol id="across" viewBox="0 0 120 12" preserveAspectRatio="none">
+        <path d="M0 6H118 M111 1L118 6 111 11" fill="none" stroke="currentColor" stroke-width="1.7"
+              vector-effect="non-scaling-stroke" stroke-linejoin="round"/>
+      </symbol>
+    </defs>
+  </svg>
+  <section>
+    <header>
+      <div class="group">
+        <svg width="25" height="27" viewBox="0 0 32 34" aria-hidden="true">
+          <path d="M16 1 30 9V25L16 33 2 25V9Z" fill="var(--pulse)"/>
+          <path d="M2 9 16 17 30 9 16 1Z" fill="white" opacity=".23"/>
+          <path d="M16 17 30 9V25L16 33Z" opacity=".14"/>
+          <path d="M5 18H10L13 10 17 24 20 15 22 18H27" fill="none" stroke="white" stroke-width="2" stroke-linejoin="round"/>
+        </svg>
+        <h1>Pulse · Window thread</h1>
+      </div>
+      <label>Trace
+        <select id="trace" aria-controls="flow">
+          <option value="all">All paths</option>
+          <option value="Read">List containers</option>
+          <option value="Quick">Stop a container</option>
+          <option value="Slow">Run a container</option>
+          <option value="Web">Search Docker Hub</option>
+          <option value="Meter">Sample stats</option>
+          <option value="Terminal">Type pwd in the terminal</option>
+        </select>
+      </label>
+    </header>
+    <div class="loop">
+      <div class="group">
+        <svg class="mini" viewBox="0 0 110 82" aria-hidden="true">
+          <rect x="1" y="1" width="108" height="80" rx="6" fill="var(--shade)" stroke="var(--rule)"/>
+          <path d="M1 18H109M1 52H109" stroke="var(--rule)"/>
+          <path d="M9 10H27M33 10H45M51 10H62" stroke="var(--sub)" stroke-width="3"/>
+          <rect x="81" y="6" width="21" height="8" rx="2" fill="var(--pulse)"/>
+          <path d="M9 27H38M9 35H29M9 43H34M51 27H64M51 35H60M51 43H63M85 27H99M85 35H98M85 43H96" stroke="var(--sub)" stroke-width="2.5"/>
+          <g fill="var(--term)"><circle cx="76" cy="27" r="2.5"/><circle cx="76" cy="35" r="2.5"/></g>
+          <circle cx="76" cy="43" r="2.5" fill="var(--rule)"/>
+          <path d="M9 71L19 68 29 70 39 63 49 66 59 60 69 66 79 61 89 64 101 58" fill="none" stroke="var(--jobs)" stroke-width="2"/>
+        </svg>
+        <div><h3><code>view</code></h3><p id="result">Builds Blood UI widgets from App state.</p></div>
+      </div>
+      <div class="exchange">
+        <code id="msg">Msg</code>
+        <svg aria-label="Input or timer to update" role="img"><use href="#across"/></svg>
+        <svg class="reverse" aria-label="Updated state to view" role="img"><use href="#across"/></svg>
+        <code>App</code>
+      </div>
+      <div><h3><code>update</code></h3><p id="action">Handles input, timers and replies. Changes App and queues work without I/O.</p></div>
+    </div>
+    <footer><code>ui.app.Runner</code><span>The window sends work through typed channels and handles desktop actions itself.</span></footer>
+  </section>
+
+  <div id="flow" aria-live="polite">
+    <div class="pair" aria-label="Typed channels between the window and workers">
+      <div class="channels engine">
+        <div class="channel"><svg role="img" aria-label="Send"><use href="#down"/></svg>
+          <div><code id="job">Job</code><small>in Order</small></div>
+        </div>
+        <div class="channel"><svg class="reverse" role="img" aria-label="Return"><use href="#down"/></svg>
+          <div><code id="reply">Reply</code><small>as Msg.Arrived</small></div>
+        </div>
+      </div>
+      <div class="channels shell">
+        <div class="channel"><svg role="img" aria-label="Send"><use href="#down"/></svg>
+          <div><code id="order">ShellOrder</code><small>in Addressed</small></div>
+        </div>
+        <div class="channel"><svg class="reverse" role="img" aria-label="Return"><use href="#down"/></svg>
+          <div><code id="event">ShellEvent</code><small>as Msg.Shell</small></div>
+        </div>
+      </div>
+    </div>
+    <section>
+      <header>
+        <h2>Worker tasks</h2>
+        <p>In one <code>scope</code>, <code>run_window</code> starts six tasks with <code>fork</code> and joins them on exit.</p>
+      </header>
+      <div class="pair">
+        <div class="worker engine">
+          <h3>
+            <svg width="23" height="19" viewBox="0 0 23 19" aria-hidden="true">
+              <path d="M0 9.5H20M4 9.5Q7 9.5 7 6T10 2H20M4 9.5Q7 9.5 7 13T10 17H20" fill="none" stroke="currentColor" stroke-width="1.6"/>
+              <g fill="currentColor"><circle cx="20" cy="2" r="2"/><circle cx="20" cy="9.5" r="2"/><circle cx="20" cy="17" r="2"/></g>
+            </svg>
+            <span id="lane">Five job lanes</span>
+          </h3>
+          <dl class="only-overview">
+            <dt>Read</dt><dd>Lists, logs, files and details</dd>
+            <dt>Quick</dt><dd>Start, stop, restart and delete</dd>
+            <dt>Slow</dt><dd>Run containers and copy files</dd>
+            <dt>Web</dt><dd>Search and inspect images</dd>
+            <dt>Meter</dt><dd>Sample resource usage</dd>
+          </dl>
+          <p class="only-trace" id="operation"></p>
+          <p class="note">Engine methods declare <code>fails { Problem }</code>. On error, <code>perform</code> returns <code>Reply.Failed</code>.</p>
+        </div>
+        <div class="worker shell">
+          <h3>
+            <svg width="23" height="19" viewBox="0 0 23 19" aria-hidden="true">
+              <path d="M3 3L10 9.5 3 16M12 16H21" fill="none" stroke="currentColor" stroke-width="2"/>
+            </svg>
+            Terminal lane
+          </h3>
+          <div class="only-overview">
+            <div class="terminal">
+              <svg viewBox="0 0 100 74" aria-hidden="true">
+                <rect x="1" y="1" width="98" height="72" rx="6" fill="var(--shade)" stroke="var(--rule)"/>
+                <path d="M1 15H99" stroke="var(--rule)"/>
+                <g fill="currentColor"><circle cx="10" cy="8" r="2"/><circle cx="17" cy="8" r="2"/><circle cx="24" cy="8" r="2"/></g>
+                <g font-family="monospace" font-size="13" fill="currentColor">
+                  <text x="9" y="33"># pwd</text><text x="9" y="49">/app</text><text x="9" y="65"># ▌</text>
+                </g>
+              </svg>
+              <p><code>Shells.attend</code> manages one session, sends keystrokes and returns output.</p>
+            </div>
+            <p class="note">The terminal waits when its channel holds eight unread events.</p>
+          </div>
+          <p class="only-trace">Shells.attend sends the input bytes to the session. The pane accepts output only for the current session.</p>
+        </div>
+      </div>
+      <footer><code>Bell.ring</code><span>Workers call <code>blood_ui_post_event</code> to wake the window after each reply or event.</span></footer>
+    </section>
+
+    <div class="pair">
+      <div class="call engine"><svg role="img" aria-label="Requires"><use href="#down"/></svg><code>needs { Engine }</code></div>
+      <div class="call shell"><svg role="img" aria-label="Requires"><use href="#down"/></svg><code>needs { Shells }</code></div>
+    </div>
+    <section>
+      <header>
+        <h2>Service layers</h2>
+        <p>At startup, <code>main</code> uses <code>provide</code> to pick a layer for each <code>shareable</code> service.</p>
+      </header>
+      <div class="pair layers">
+        <div class="engine">
+          <div class="layer"><code>Engine.Live</code><p id="live">Runs wslc.exe for containers and curl.exe for registry requests.</p></div>
+          <div class="layer"><code>Engine.Demo</code><p id="demo">Keeps sample data in memory behind a mutex.</p></div>
+        </div>
+        <div class="shell">
+          <div class="layer"><code>Shells.Live</code><p id="liveShell">Runs wslc.exe exec through a Windows pseudoconsole.</p></div>
+          <div class="layer"><code>Shells.Demo</code><p id="demoShell">Simulates a prompt and answers a few commands in memory.</p></div>
+        </div>
+      </div>
+      <footer><code>--demo</code><span>Selects both demo layers. The same window and workers run in either mode.</span></footer>
+    </section>
+  </div>
+</main>
+<script>
+  // One successful example per lane. The overview stays readable without JavaScript.
+  const traces = {
+    Read: {
+      msg: 'Msg.Tick', action: 'On the Containers page, a timer queues a refresh if no read is pending.',
+      job: 'Job.Containers', operation: 'perform calls Engine.containers() to fetch the current rows.',
+      live: 'Runs wslc.exe list and decodes each JSON record.',
+      demo: 'Copies the current container rows from the sandbox.',
+      reply: 'Reply.Containers', result: 'Shows the refreshed container list.'
+    },
+    Quick: {
+      msg: 'Msg.Act', action: 'Stop marks the container as busy and queues a lifecycle change.',
+      job: 'Job.Change', operation: 'perform calls Engine.change with a stop request. It can run while a download is in progress.',
+      live: 'Checks the operation and container ID, then runs wslc.exe stop.',
+      demo: 'Marks the simulated container as exited.',
+      reply: 'Reply.Changed', result: 'Shows confirmation while the list refreshes.'
+    },
+    Slow: {
+      msg: 'Msg.Submit', action: 'The run form builds a RunSpec and queues a Run change.',
+      job: 'Job.Change', operation: 'perform calls Engine.change with the run specification. Other lanes stay available during the pull.',
+      live: 'Runs wslc.exe run --detach. WSLC fetches a missing image.',
+      demo: 'Adds a running container and any new named volumes to the sandbox.',
+      reply: 'Reply.Changed', result: 'Shows a start notification and refreshes the list.'
+    },
+    Web: {
+      msg: 'Msg.Seek', action: 'After typing pauses for 400 ms, the picker queues the current query.',
+      job: 'Job.Look', operation: 'perform calls Engine.look with the Docker Hub query. The picker checks that the reply still matches the search.',
+      live: 'Uses curl.exe to search Docker Hub and checks the returned names.',
+      demo: 'Searches a built-in catalogue of images.',
+      reply: 'Reply.Found', result: 'Displays matching images in the picker.'
+    },
+    Meter: {
+      msg: 'Msg.Sample', action: 'A timer requests usage every 8 seconds, or every 3 with Stats open.',
+      job: 'Job.Stats', operation: 'perform calls Engine.stats(). On return, App.record adds the readings to each container’s history.',
+      live: 'Runs wslc.exe stats and decodes the usage counters.',
+      demo: 'Generates sample readings for running containers.',
+      reply: 'Reply.Stats', result: 'Plots recent CPU, memory, network and disk usage.'
+    },
+    Terminal: {
+      msg: 'Msg.Pane', action: 'The pane encodes the keys for pwd and Enter, then queues the bytes.',
+      order: 'ShellOrder.Type', event: 'ShellEvent.Output',
+      liveShell: 'The shell inside the container prints its working directory over the pseudoconsole.',
+      demoShell: 'The simulated shell recognizes pwd and prints /app.',
+      result: 'Displays the working directory in the terminal.'
+    }
+  }
+  const diagram = document.getElementById('pulse')
+  const picker = document.getElementById('trace')
+  const original = new Map([...diagram.querySelectorAll('[id]')].filter(el => el.matches('code, p, span'))
+    .map(el => [el, el.textContent]))
+  function showTrace() {
+    const name = picker.value
+    const trace = traces[name]
+    diagram.classList.toggle('focus', Boolean(trace))
+    diagram.dataset.route = name === 'Terminal' ? 'shell' : 'engine'
+    for (const [el, label] of original) el.textContent = trace?.[el.id] ?? label
+    if (trace) document.getElementById('lane').textContent = name + ' lane'
+  }
+  picker.addEventListener('change', showTrace)
+  showTrace()
+</script>
+</body>
+</html>

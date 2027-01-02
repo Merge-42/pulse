@@ -135,7 +135,19 @@ Pulse sends a registry only two things: what you type in its search, and the nam
 
 ## 3. How the code fits together
 
-Row actions, search and clickable ports come from [Docker Desktop](https://docs.docker.com/desktop/use-desktop/container/), and the separate image and container pages from [Podman Desktop](https://podman-desktop.io/docs/containers). Logs stay below the list so you can switch containers without leaving the page.
+The window thread owns `App`. Read down either column to follow a request and back up to see how the result reaches `update`. The blue path handles container and image jobs. The green path keeps the terminal responsive while those jobs run.
+
+![Pulse architecture. The window sends jobs to five Engine workers and terminal orders to one Shells worker. Replies and shell events return as messages. Blood provides live or demo layers for both services.](docs/architecture.png)
+
+Open [the interactive diagram](docs/architecture.html) in a browser from your checkout and choose a **Trace** to follow one action through the code. It works offline.
+
+### How a stats sample reaches a graph
+
+1. A timer sends `Msg.Sample`. If a reading is due, `update` queues `Job.Stats`. The event loop sends it to the `Meter` lane over a typed `std.sync.Channel<Order>`.
+2. The worker calls `perform`, which declares `needs { Engine }`. At startup, `main` uses `provide` to supply `Engine.Live` and `Shells.Live`, or their demo layers with `--demo`. The same `Engine.stats()` call reads WSLC counters or generates sample readings.
+3. The service declares `fails { Problem }`. The worker sends `Reply.Stats` or `Reply.Failed` through the reply channel, then calls `Bell.ring` to wake the window. The event loop wraps the reply in `Msg.Arrived`. On success, `update` records the readings and `view` draws the graphs from that history.
+
+### Source files
 
 | File | Responsibility |
 | --- | --- |
@@ -152,11 +164,7 @@ Row actions, search and clickable ports come from [Docker Desktop](https://docs.
 | [src/main.blood](src/main.blood) | Opens the window, runs the worker lanes, and opens links and file dialogs. |
 | [package.blood](package.blood) | Dependencies, the icon and version details, and the switch that makes this a windowed app with no console. |
 
-One loop ties these together.
-
-1. A click becomes a `Msg`. `update` changes the state and may queue a `Job`.
-2. A worker lane runs the job through `Engine`. Reads, quick changes, usage, registry searches, and downloads or copies have separate lanes, so you can stop a container while a large image arrives. The terminal has its own.
-3. The reply returns as another `Msg` and `view` draws the new state.
+Row actions, search and clickable ports come from [Docker Desktop](https://docs.docker.com/desktop/use-desktop/container/), and the separate image and container pages from [Podman Desktop](https://podman-desktop.io/docs/containers). Logs stay below the list so you can switch containers without leaving the page.
 
 Workers wake the window with `blood_ui_post_event`, the one `ui` call that is safe from any thread, so the window sleeps between events. Blood's own [terminal app](https://github.com/anomalyco/blood/tree/dev/apps/bterm) uses the same pattern.
 
