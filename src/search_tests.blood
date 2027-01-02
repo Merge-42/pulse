@@ -1,0 +1,115 @@
+namespace pulse
+
+// A registry request is in flight when the picker changes. Its reply and
+// the latest typing timer can arrive in either order.
+@derive(Copy, Eq, Hash, Show)
+priv enum SearchChange { Edit, Retype, Switch, Local, Short, Close, Reopen }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SearchOrder { Waiting, Timer, Reply, TimerFirst, ReplyFirst }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SearchCase { change: SearchChange, order: SearchOrder = .Waiting }
+
+@derive(Copy)
+priv struct Searches { failed: bool }
+
+priv fn type_query(mut app: App, text: str, mut cmds: ui.Cmds<Msg>) {
+    app.finder.query.set(text)
+    app.look_soon(mut cmds)
+}
+
+priv fn search_answer(job: Job, failed: bool, label: str) -> Msg {
+    let .Look { edits, .. } = job else { return .Back }
+    if failed { return .Arrived { reply: .Failed { job: job.clone(), message: label.clone() } } }
+    .Arrived { reply: .Found { edits, rows: [Found { name: label.clone() }] } }
+}
+
+impl verify.Model<SearchCase, SearchOrder> for Searches {
+    fn init(_m: Self, mut out: Vec<SearchCase>) {
+        for change in [SearchChange.Edit, .Retype, .Switch, .Local, .Short, .Close, .Reopen] {
+            out.push(SearchCase { change })
+        }
+    }
+
+    fn actions(_m: Self, s: SearchCase, mut out: Vec<SearchOrder>) {
+        match s.order {
+            .Waiting => { out.push(.Timer); out.push(.Reply) }
+            .Timer => out.push(.TimerFirst)
+            .Reply => out.push(.ReplyFirst)
+            _ => {}
+        }
+    }
+
+    fn step(_m: Self, s: SearchCase, order: SearchOrder) -> Option<SearchCase> {
+        .Some(SearchCase { change: s.change, order })
+    }
+
+    fn check(m: Self, s: SearchCase, mut broken: Vec<verify.FailureId>) {
+        let app = App { demo: false, dialog: .Find, finder: Finder { source: .Hub } }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        type_query(mut app, "redis", mut cmds)
+        let first = app.finder.edits
+        update(mut app, .Seek { edits: first }, mut cmds)
+        if !(app.outbox.len() == 1 && app.outbox[0] is .Look { .. }) {
+            broken.push(verify.FailureId.invariant("send", .Custom("missing initial request")))
+            return
+        }
+        let old = search_answer(app.outbox[0], m.failed, "old")
+        app.outbox.clear()
+        match s.change {
+            .Edit => type_query(mut app, "postgres", mut cmds)
+            .Retype => { type_query(mut app, "red", mut cmds); type_query(mut app, "redis", mut cmds) }
+            .Switch => update(mut app, .LookIn { source: .Quay }, mut cmds)
+            .Local => update(mut app, .LookIn { source: .Local }, mut cmds)
+            .Short => type_query(mut app, "r", mut cmds)
+            .Close => update(mut app, .Back, mut cmds)
+            .Reopen => {
+                update(mut app, .Back, mut cmds)
+                update(mut app, .Find, mut cmds)
+                app.outbox.clear() // Local image listing
+                type_query(mut app, "redis", mut cmds)
+            }
+        }
+        update(mut app, .Seek { edits: first }, mut cmds)
+        let timer = Msg.Seek { edits: app.finder.edits }
+        match s.order {
+            .Waiting => {}
+            .Timer => update(mut app, timer, mut cmds)
+            .Reply => update(mut app, old, mut cmds)
+            .TimerFirst => { update(mut app, timer, mut cmds); update(mut app, old, mut cmds) }
+            .ReplyFirst => { update(mut app, old, mut cmds); update(mut app, timer, mut cmds) }
+        }
+        if !app.finder.rows.is_empty() || !app.finder.error.is_empty() {
+            broken.push(verify.FailureId.invariant("display", .Custom("stale answer at $s")))
+        }
+        let due = match s.change {
+            .Edit | .Retype | .Reopen => s.order == .TimerFirst || s.order == .ReplyFirst
+            .Switch => s.order == .Reply || s.order == .TimerFirst || s.order == .ReplyFirst
+            _ => false
+        }
+        if !due {
+            if !app.outbox.is_empty() {
+                broken.push(verify.FailureId.invariant("wait", .Custom("early request at $s")))
+            }
+            return
+        }
+        if !(app.outbox.len() == 1 && app.outbox[0] is .Look { input, .. } && input == app.finder.lookup()) {
+            broken.push(verify.FailureId.invariant("send", .Custom("wrong request at $s")))
+            return
+        }
+        update(mut app, search_answer(app.outbox[0], false, "new"), mut cmds)
+        update(mut app, .Arrived { reply: .Found { edits: first, rows: [Found { name: "late" }] } }, mut cmds)
+        if !app.finder.ready || names(app) != ["new"] {
+            broken.push(verify.FailureId.invariant("display", .Custom("lost latest result at $s")))
+        }
+    }
+}
+
+test "registry searches ignore stale replies and wait for the latest typing pause" {
+    for failed in [false, true] {
+        let spec = verify.spec<Searches, SearchCase, SearchOrder>(Searches { failed })
+        let space = spec.explore(verify.ExploreOptions { name: "registry searches" })
+        assert space.states_len() == 35
+    }
+}

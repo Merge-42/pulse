@@ -208,19 +208,19 @@ priv fn name_list(mut v: ui.View<Msg>, look: Look, names: Vec<str>) {
     }
 }
 
-priv fn confirm(mut v: ui.View<Msg>, look: Look, key: str, title: str, detail: str, names: Vec<str>, verb: str, move act: Msg) {
+priv fn confirm(mut v: ui.View<Msg>, look: Look, key: str, title: str, detail: str, names: Vec<str>, verb: str, serial: u64) {
     ui.kit.dialog(mut v, key, true, title, look.kit, .Back) { mut v =>
         v.text_box("detail", detail, .Fill, .Hug, look.muted)
         if !names.is_empty() { name_list(mut v, look, names) }
         v.row("buttons", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
             ui.kit.button(mut v, "cancel", "Cancel", ui.kit.ButtonStyle {}, look.kit, .Back)
-            ui.kit.button(mut v, "submit", verb, ui.kit.ButtonStyle { kind: .Danger }, look.kit, act.clone())
+            ui.kit.button(mut v, "submit", verb, ui.kit.ButtonStyle { kind: .Danger }, look.kit, .Confirm { serial })
         }
     }
 }
 
-// The listed items are exactly what gets removed, even if more become unused meanwhile.
-priv fn remove_dialog(page: Page, items: Vec<Item>, look: Look, mut v: ui.View<Msg>) {
+// Keep the original selection even if more items become unused before confirmation.
+priv fn remove_dialog(page: Page, items: Vec<Item>, serial: u64, look: Look, mut v: ui.View<Msg>) {
     let one = items.len() == 1
     let title = if one { "Remove ${items[0].label}?" } else { "Remove ${count_of(items.len(), page)}?" }
     let detail = match page {
@@ -229,10 +229,10 @@ priv fn remove_dialog(page: Page, items: Vec<Item>, look: Look, mut v: ui.View<M
         .Volumes => "The data in a removed volume is deleted for good."
     }
     let names: Vec<str> = if one { [] } else { items.map { item => item.label.clone() } }
-    confirm(mut v, look, "remove", title, detail, names, "Remove", .Delete { page, items: items.clone() })
+    confirm(mut v, look, "remove", title, detail, names, "Remove", serial)
 }
 
-priv fn replace_dialog(input: Change, names: Vec<str>, look: Look, mut v: ui.View<Msg>) {
-    let detail = "The container folder already holds these names. Folders are merged, and files are overwritten."
-    confirm(mut v, look, "replace", "Replace in the container?", detail, names, "Replace", .Copying { input: input.clone() })
+priv fn replace_dialog(names: Vec<str>, serial: u64, look: Look, mut v: ui.View<Msg>) {
+    let detail = "These names may already exist. Matching folders will be merged and files overwritten."
+    confirm(mut v, look, "replace", "Replace in the container?", detail, names, "Replace", serial)
 }

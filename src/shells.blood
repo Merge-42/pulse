@@ -175,7 +175,8 @@ pub layer Shells.Demo: Shells needs { Bell } {
                     shell = Pretend {}
                     PROMPT
                 }
-                .Type { bytes } => shell.press(std.text.from_utf8_lossy(bytes))
+                .Close => { serial = 0; shell = Pretend {}; continue }
+                .Type { bytes } if serial != 0 && !shell.over => shell.press(std.text.from_utf8_lossy(bytes))
                 _ => continue
             }
             let bytes = std.bytes.Bytes.new()

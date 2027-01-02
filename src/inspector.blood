@@ -91,7 +91,7 @@ priv fn terminal(s: App, look: Look, mut v: ui.View<Msg>) {
     if s.term is .Some(term) && term.ended {
         v.row("ended", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets.xy(20.0, 8.0) }) { mut v =>
             v.text("note", "The shell ended.", look.muted)
-            ui.kit.button(mut v, "again", "New shell", ui.kit.ButtonStyle { size: .Sm }, look.kit, .Reopen)
+            ui.kit.button(mut v, "again", "New shell", ui.kit.ButtonStyle { size: .Sm }, look.kit, .Reopen { serial: term.serial })
         }
     }
 }

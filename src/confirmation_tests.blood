@@ -1,0 +1,178 @@
+namespace pulse
+
+// Two openings let a click arrive after cancellation, during a different
+// confirmation, or after the same request has been opened again.
+@derive(Copy, Eq, Hash)
+priv enum ConfirmPhase { Closed, Open, Queued, Unexpected }
+
+@derive(Copy, Eq, Hash)
+priv struct ConfirmState { opened: u64 = 0, phase: ConfirmPhase = .Closed }
+
+@derive(Copy, Show)
+priv enum ConfirmAction { Open, Cancel, Click(u64) }
+
+@derive(Copy)
+priv struct Confirmations {}
+
+impl verify.Model<ConfirmState, ConfirmAction> for Confirmations {
+    fn init(_m: Self, mut out: Vec<ConfirmState>) { out.push(ConfirmState {}) }
+
+    fn actions(_m: Self, s: ConfirmState, mut out: Vec<ConfirmAction>) {
+        if s.phase == .Closed && s.opened < 2 { out.push(.Open) }
+        if s.phase == .Open { out.push(.Cancel) }
+        for i in 0..s.opened { out.push(.Click(i)) }
+    }
+
+    fn step(_m: Self, s: ConfirmState, a: ConfirmAction) -> Option<ConfirmState> {
+        let next = s
+        match a {
+            .Open => { next.opened += 1; next.phase = .Open }
+            .Cancel => next.phase = .Closed
+            .Click(i) => if s.phase == .Open && i + 1 == s.opened { next.phase = .Queued }
+        }
+        .Some(next)
+    }
+}
+
+impl verify.Named<ConfirmAction> for Confirmations {
+    fn action_name(_m: Self, a: ConfirmAction) -> str { "$a" }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Prompt { Container, Image, Volume, Replace }
+
+priv struct ConfirmationUI {
+    first: Prompt
+    second: Prompt
+    app: App = App { demo: false }
+    clicks: Vec<Msg> = []
+}
+
+priv fn Prompt.page(p: Prompt) -> Page {
+    match p { .Container => .Containers, .Image => .Images, .Volume => .Volumes, .Replace => .Containers }
+}
+
+// Capture the actual button message without delivering it yet.
+priv fn ConfirmationUI.open(mut t: ConfirmationUI, mut cmds: ui.Cmds<Msg>) {
+    let p = if t.clicks.is_empty() { t.first } else { t.second }
+    t.app.page = p.page()
+    if p == .Replace {
+        let pick = Pick.Add { id: "db", path: "/", folder: false }
+        update(mut t.app, .Picked { pick, paths: ["C:\\note"] }, mut cmds)
+    } else {
+        let items = t.app.unused()
+        update(mut t.app, .Ask { dialog: .Remove { page: p.page(), items } }, mut cmds)
+    }
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(t.app, mut sh, ui.OutlineText {}, view)
+    let id = in_dialog(if p == .Replace { "replace" } else { "remove" }).child("submit")
+    w.input_with(mut t, .Activate { id }, { t, mut v => view(t.app, mut v) }, { mut t, move msg, move cmds =>
+        t.clicks.push(move msg)
+        move cmds
+    })
+}
+
+priv fn Prompt.matches_job(p: Prompt, job: Job) -> bool {
+    match job {
+        .Change { input: .Delete { page, names }, .. } => p != .Replace && page == p.page() && names == ["target"]
+        .Change { input: .Add { id, sources, path }, .. } => p == .Replace && id == "db" && path == "/" && sources == ["C:\\note"]
+        _ => false
+    }
+}
+
+impl verify.Sut<ConfirmState, ConfirmAction> for ConfirmationUI {
+    fn reset(mut t: Self) {
+        t.clicks.clear()
+        t.app = App {
+            demo: false, loaded: true, images_loaded: true, volumes_loaded: true,
+            rows: [
+                Container { id: "target", name: "target", image: "test", state: "exited" },
+                Container { id: "db", name: "db", image: "test", state: "running" },
+            ],
+            images: [Image { id: "target", repository: "<none>", tag: "", created: "", size: "", containers: "0" }],
+            volumes: [Volume { name: "target" }],
+            selected: "db", folder: Folder { ready: true, rows: [Entry { name: "note", kind: .File }] },
+        }
+    }
+
+    fn apply(mut t: Self, a: ConfirmAction) fails { verify.Refused } {
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        match a {
+            .Open => t.open(mut cmds)
+            .Cancel => update(mut t.app, .Back, mut cmds)
+            .Click(i) => update(mut t.app, t.clicks[i].clone(), mut cmds)
+        }
+    }
+
+    fn observe(t: Self) -> ConfirmState {
+        let opened = t.clicks.len()
+        let p = if opened == 1 { t.first } else { t.second }
+        let phase: ConfirmPhase = match t.app.dialog {
+            .Closed if t.app.outbox.is_empty() => .Closed
+            .Closed if t.app.outbox.len() == 1 && p.matches_job(t.app.outbox[0]) => .Queued
+            .Remove { page, .. } if t.app.outbox.is_empty() && p != .Replace && page == p.page() => .Open
+            .Replace { .. } if t.app.outbox.is_empty() && p == .Replace => .Open
+            _ => .Unexpected
+        }
+        ConfirmState { opened, phase }
+    }
+}
+
+test "only the current confirmation button can queue its request, once" {
+    let spec = verify.spec<Confirmations, ConfirmState, ConfirmAction>(Confirmations {})
+    let space = spec.explore(verify.ExploreOptions { name: "confirmation" })
+    assert space.states_len() == 7
+    let prompts = [Prompt.Container, .Image, .Volume, .Replace]
+    for first in prompts {
+        for second in prompts {
+            let ui = ConfirmationUI { first, second }
+            spec.conform(space, mut ui, verify.ConformOptions { name: "$first then $second" })
+        }
+    }
+}
+
+test "an incomplete listing or duplicate filename requires confirmation" {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    let pick = Pick.Add { id: "db", path: "/", folder: false }
+    for folder in [Folder {}, Folder { ready: true, error: "offline" }] {
+        let app = App { demo: false, selected: "db", folder: folder.clone() }
+        update(mut app, .Picked { pick: pick.clone(), paths: ["C:\\note"] }, mut cmds)
+        assert app.dialog is .Replace { names, .. } && names == ["note"]
+        assert app.outbox.is_empty()
+    }
+    let app = App { demo: false, selected: "db", folder: Folder { ready: true } }
+    update(mut app, .Picked { pick, paths: ["C:\\a\\note", "C:\\b\\note"] }, mut cmds)
+    assert app.dialog is .Replace { names, .. } && names == ["note"]
+    assert app.outbox.is_empty()
+}
+
+test "a new file conflict requires a new confirmation" {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    let note = Entry { name: "note", kind: .File }
+    let app = App { demo: false, selected: "db", folder: Folder { ready: true, rows: [note.clone()] } }
+    let pick = Pick.Add { id: "db", path: "/", folder: false }
+    update(mut app, .Picked { pick, paths: ["C:\\note", "C:\\log"] }, mut cmds)
+    let first = app.confirmation
+    let rows: Vec<Entry> = [note, Entry { name: "log", kind: .File }]
+    update(mut app, .Arrived { reply: .Files { id: "db", path: "/", rows } }, mut cmds)
+    update(mut app, .Confirm { serial: first }, mut cmds)
+    assert app.dialog is .Replace { names, .. } && names == ["note", "log"]
+    update(mut app, .Confirm { serial: first }, mut cmds)
+    assert app.outbox.is_empty() && app.confirmation != first
+    update(mut app, .Confirm { serial: app.confirmation }, mut cmds)
+    assert app.outbox.len() == 1 && app.copying == 1 && app.dialog is .Closed
+}
+
+test "a file picker or confirmation for a previous destination cannot start a copy" {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    let app = App { demo: false, selected: "db", folder: Folder { ready: true, rows: [Entry { name: "note", kind: .File }] } }
+    let picked = Msg.Picked { pick: .Add { id: "db", path: "/", folder: false }, paths: ["C:\\note"] }
+    update(mut app, picked.clone(), mut cmds)
+    assert app.dialog is .Replace { .. }
+    let serial = app.confirmation
+    app.folder.path = "/other"
+    update(mut app, .Confirm { serial }, mut cmds)
+    update(mut app, move picked, mut cmds)
+    assert app.dialog is .Closed && app.copying == 0 && app.outbox.is_empty()
+}

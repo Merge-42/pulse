@@ -384,7 +384,7 @@ test "a registry search leads to a version, and back to the results" {
         say(mut s, .Find)
         say(mut s, .LookIn { source: .Hub })
         // Nothing is sent until there is something to search for.
-        assert s.finder.ready && names(s).is_empty() && !s.finder.looking
+        assert s.finder.ready && names(s).is_empty() && s.finder.active is .None
         search_for(mut s, "nginx")
         assert names(s) == ["nginx", "nginx/nginx-ingress"]
         press(mut s, PICKER.child("found").index(0))
@@ -420,20 +420,20 @@ test "typing waits for a pause, and late search answers are ignored" {
     update(mut s, .Seek { edits: s.finder.edits }, mut cmds)
     assert s.outbox.len() == 1 && s.outbox[0].lane() == .Web && s.reading == 1
     // A newer search waits for the running one, then replaces it.
+    let old = s.finder.edits
     s.finder.query.set("redis")
     s.look_soon(mut cmds)
     update(mut s, .Seek { edits: s.finder.edits }, mut cmds)
     assert s.outbox.len() == 1
-    let old = Lookup { source: .Hub, query: "postgres" }
-    update(mut s, .Arrived { reply: .Found { input: old.clone(), rows: [Found { name: "postgres" }] } }, mut cmds)
+    update(mut s, .Arrived { reply: .Found { edits: old, rows: [Found { name: "postgres" }] } }, mut cmds)
     assert !s.finder.ready && s.outbox.len() == 2
-    update(mut s, .Arrived { reply: .Failed { job: .Look { input: s.finder.lookup() }, message: "offline" } }, mut cmds)
+    update(mut s, .Arrived { reply: .Failed { job: s.outbox[1].clone(), message: "offline" } }, mut cmds)
     assert s.finder.ready && s.finder.error == "offline" && s.reading == 1
     // An answer that arrives after the picker closed starts nothing new.
     s.finder.query.set("mysql")
     s.look_soon(mut cmds)
     update(mut s, .Back, mut cmds)
-    update(mut s, .Arrived { reply: .Found { input: old, rows: [] } }, mut cmds)
+    update(mut s, .Arrived { reply: .Found { edits: old, rows: [] } }, mut cmds)
     assert s.dialog is .Run && s.outbox.len() == 2
 }
 

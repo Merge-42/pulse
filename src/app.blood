@@ -13,7 +13,7 @@ priv enum Dialog {
     Run
     Find
     Remove { page: Page, items: Vec<Item> }
-    Replace { input: Change, names: Vec<str> }
+    Replace { id: str, path: str, sources: Vec<str>, names: Vec<str> }
 }
 
 // Work for the background lanes. The window thread never waits for wslc.exe.
@@ -24,7 +24,7 @@ priv enum Job {
     Stats
     Logs { id: str }
     Files { id: str, path: str }
-    Look { input: Lookup }
+    Look { input: Lookup, edits: u64 }
     Inspect { image: str }
     Setup { id: str }
     Change { input: Change, label: str }
@@ -37,7 +37,7 @@ priv enum Reply {
     Stats { rows: Vec<Usage> }
     Logs { id: str, text: str }
     Files { id: str, path: str, rows: Vec<Entry> }
-    Found { input: Lookup, rows: Vec<Found> }
+    Found { edits: u64, rows: Vec<Found> }
     Inspected { image: str, defaults: Defaults }
     Setup { setup: Setup }
     Changed { input: Change, label: str }
@@ -85,11 +85,10 @@ priv enum Msg {
     Take { name: str }
     Submit
     Act { op: str, id: str, name: str }
-    Delete { page: Page, items: Vec<Item> }
+    Confirm { serial: u64 }
     Open { path: str }
     Choose { pick: Pick }
     Picked { pick: Pick, paths: Vec<str> }
-    Copying { input: Change }
     Browse { port: str }
     Unopened { what: str }
     Fitted { fit: Fit }
@@ -97,7 +96,7 @@ priv enum Msg {
     PaneTick
     Pasted { text: str }
     Shell { event: ShellEvent }
-    Reopen
+    Reopen { serial: u64 }
     Arrived { reply: Reply }
     Fade { serial: u64 }
 }
@@ -137,6 +136,9 @@ priv struct App {
     loaded: bool = false
     images_loaded: bool = false
     volumes_loaded: bool = false
+    // Each volume refresh queues a container read followed by a volume read.
+    volume_refreshes: u64 = 0
+    volume_check_failed: bool = false
     error: str = ""
     selected: str = ""
     log: str = ""
@@ -151,6 +153,7 @@ priv struct App {
     terms: u64 = 0
     fit: Option<Fit> = .None
     dialog: Dialog = .Closed
+    confirmation: u64 = 0
     form: Form = Form {}
     finder: Finder = Finder {}
     // Counts edits of the image box, so its image is looked up once typing pauses.
@@ -202,7 +205,7 @@ priv fn perform(move job: Job) -> Reply needs { Engine } {
             .Stats => Reply.Stats { rows: Engine.stats()? }
             .Logs { id } => Reply.Logs { id: id.clone(), text: Engine.logs(id)? }
             .Files { id, path } => Reply.Files { id: id.clone(), path: path.clone(), rows: Engine.files(id, path)? }
-            .Look { input } => Reply.Found { input: input.clone(), rows: Engine.look(input)? }
+            .Look { input, edits } => Reply.Found { edits, rows: Engine.look(input)? }
             .Inspect { image } => Reply.Inspected { image: image.clone(), defaults: Engine.defaults(image)? }
             .Setup { id } => Reply.Setup { setup: Engine.setup(id)? }
             .Change { input, label } => {
@@ -228,6 +231,7 @@ pub fn App.refresh(mut s: App) {
         .Images => s.push(.Images)
         // Containers say which volumes are in use.
         .Volumes => {
+            s.volume_refreshes += 1
             s.push(.Containers)
             s.push(.Volumes)
         }
@@ -374,6 +378,11 @@ pub fn App.volume_users(s: App, volume: str) -> Vec<str> {
     move names
 }
 
+// Cached rows stay visible during a refresh, but cannot authorize deletion.
+pub fn App.volume_lists_ready(s: App) -> bool {
+    s.loaded && s.volumes_loaded && s.volume_refreshes == 0 && !s.volume_check_failed
+}
+
 // What the page's clean-up button removes: nothing that is running or in use.
 pub fn App.unused(s: App) -> Vec<Item> {
     match s.page {
@@ -383,8 +392,7 @@ pub fn App.unused(s: App) -> Vec<Item> {
         .Images => s.images
             .filter({ image => image.containers == "0" })
             .map({ image => image.item() })
-        // Without a fresh container list every volume would look unused.
-        .Volumes => if !s.loaded { [] } else {
+        .Volumes => if !s.volume_lists_ready() { [] } else {
             s.volumes
                 .filter({ volume => s.volume_users(volume.name).is_empty() })
                 .map({ volume => Item { id: volume.name.clone(), label: volume.label() } })
@@ -451,16 +459,22 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
         _ => true
     }
     if read && s.reading > 0 { s.reading -= 1 }
+    if (reply is .Volumes { .. } || reply is .Failed { job: .Volumes, .. }) && s.volume_refreshes > 0 {
+        s.volume_refreshes -= 1
+    }
     match move reply {
         .Containers { rows } => {
             let was_running = s.running(s.selected)
             s.rows = move rows
             s.loaded = true
+            s.volume_check_failed = false
             s.error = ""
             let gone = !s.selected.is_empty() && !s.rows.any { row => row.id == s.selected }
             if gone {
                 s.close_inspector()
-            } else if !was_running && s.running(s.selected) && s.tab == .Files {
+            } else if !s.running(s.selected) {
+                s.close_shell()
+            } else if !was_running && s.tab == .Files {
                 let path = s.folder.path.clone()
                 s.list_folder(move path)
             }
@@ -473,7 +487,8 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
         .Volumes { rows } => {
             s.volumes = move rows
             s.volumes_loaded = true
-            s.error = ""
+            // A successful volume listing cannot clear a failed container lookup.
+            if !s.volume_check_failed { s.error = "" }
         }
         .Stats { rows } => {
             s.metering = false
@@ -496,7 +511,7 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             s.folder.ready = true
             s.folder.error = ""
         }
-        .Found { input, rows } => s.answered(input, move rows, "")
+        .Found { edits, rows } => s.answered(edits, move rows, "")
         .Inspected { image, defaults } => s.inspected(image, .Known { defaults })
         .Setup { setup } => { if setup.id == s.selected { s.setup = .Some(move setup) } }
         .Changed { input, label } => {
@@ -508,7 +523,11 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
         .Failed { job, message } => {
             match job {
                 // The list keeps its last good rows and explains why they are stale.
-                .Containers | .Images | .Volumes => s.error = message.clone()
+                .Containers | .Volumes => {
+                    s.volume_check_failed = true
+                    s.error = message.clone()
+                }
+                .Images => s.error = message.clone()
                 // CPU and memory are extras. The next sample tries again.
                 .Stats => s.metering = false
                 .Logs { id } => {
@@ -526,7 +545,7 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
                     s.folder.ready = true
                     s.folder.error = message.clone()
                 }
-                .Look { input } => s.answered(input, [], message)
+                .Look { edits, .. } => s.answered(edits, [], message)
                 .Inspect { image } => s.inspected(image, .Unknown { reason: message.clone() })
                 .Setup { id } => { if id == s.selected { s.setup_error = message.clone() } }
                 .Change { input, .. } => {
@@ -536,6 +555,12 @@ priv fn receive(mut s: App, move reply: Reply, mut cmds: ui.Cmds<Msg>) {
             }
         }
     }
+}
+
+// A button belongs to one opening, even when the same request is reopened.
+priv fn App.ask(mut s: App, move dialog: Dialog) {
+    s.confirmation += 1
+    s.dialog = move dialog
 }
 
 priv fn App.transfer(mut s: App, move input: Change) {
@@ -555,17 +580,28 @@ priv fn App.picked(mut s: App, pick: Pick, paths: Vec<str>) {
         .Mount { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].source.set(paths[0]) } }
         .SaveFile { id, path } => s.transfer(.Save { id: id.clone(), path: path.clone(), folder: false, target: paths[0].clone() })
         .SaveFolder { id, path } => s.transfer(.Save { id: id.clone(), path: path.clone(), folder: true, target: paths[0].clone() })
-        .Add { id, path, .. } => {
-            let clashes: Vec<str> = []
-            if id == s.selected && path == s.folder.path {
-                for source in paths {
-                    let name = base_name(source)
-                    if s.folder.rows.any({ entry => entry.name == name }) { clashes.push(name) }
-                }
-            }
-            let input = Change.Add { id: id.clone(), sources: paths.clone(), path: path.clone() }
-            if clashes.is_empty() { s.transfer(move input) } else { s.dialog = .Replace { input, names: clashes } }
+        .Add { id, path, .. } => s.add_files(id, path, paths, [])
+    }
+}
+
+// Recheck at confirmation. A refresh may have revealed more conflicts since
+// the picker closed. An incomplete listing cannot rule out any of the names.
+priv fn App.add_files(mut s: App, id: str, path: str, sources: Vec<str>, approved: Vec<str>) {
+    if id != s.selected || path != s.folder.path { return }
+    let uncertain = !s.folder.ready || !s.folder.error.is_empty() || s.copying > 0
+    let clashes: Vec<str> = []
+    let seen: Vec<str> = []
+    for source in sources {
+        let name = base_name(source)
+        if uncertain || seen.contains(name) || s.folder.rows.any({ entry => entry.name == name }) {
+            if !clashes.contains(name) { clashes.push(name.clone()) }
         }
+        seen.push(move name)
+    }
+    if clashes.any({ name => !approved.contains(name) }) {
+        s.ask(.Replace { id: id.clone(), path: path.clone(), sources: sources.clone(), names: clashes })
+    } else {
+        s.transfer(.Add { id: id.clone(), path: path.clone(), sources: sources.clone() })
     }
 }
 
@@ -575,7 +611,7 @@ priv fn App.shell_event(mut s: App, event: ShellEvent) {
     match event {
         // Output can still arrive from a session that was just closed.
         .Output { serial, bytes } => {
-            if serial == term.serial { term.pane.feed(bytes.view_of(), s.now_ns, mut actions) }
+            if serial == term.serial && !term.ended { term.pane.feed(bytes.view_of(), s.now_ns, mut actions) }
         }
         .Ended { serial } => { if serial == term.serial { term.ended = true } }
     }
@@ -585,9 +621,14 @@ priv fn App.shell_event(mut s: App, event: ShellEvent) {
 
 // Searches a registry for what the picker shows, unless a search is already running.
 priv fn App.look(mut s: App) {
-    if s.finder.ready || s.finder.looking || !(s.dialog is .Find) { return }
-    s.finder.looking = true
-    s.push(.Look { input: s.finder.lookup() })
+    if s.finder.ready || !(s.dialog is .Find) { return }
+    if s.finder.active is .Some(_) {
+        s.finder.waiting = true
+        return
+    }
+    s.finder.waiting = false
+    s.finder.active = .Some(s.finder.edits)
+    s.push(.Look { input: s.finder.lookup(), edits: s.finder.edits })
 }
 
 pub fn App.look_soon(mut s: App, mut cmds: ui.Cmds<Msg>) {
@@ -595,10 +636,14 @@ pub fn App.look_soon(mut s: App, mut cmds: ui.Cmds<Msg>) {
     if !s.finder.ready { cmds.after(std.time.millis(400), .Seek { edits: s.finder.edits }) }
 }
 
-priv fn App.answered(mut s: App, input: Lookup, move rows: Vec<Found>, error: str) {
-    s.finder.looking = false
-    if input != s.finder.lookup() {
-        s.look()
+// The same text can belong to a later edit or a newly opened picker.
+priv fn App.answered(mut s: App, edits: u64, move rows: Vec<Found>, error: str) {
+    if s.finder.active != .Some(edits) { return }
+    s.finder.active = .None
+    if !(s.dialog is .Find) { return }
+    if edits != s.finder.edits {
+        // Only start a replacement if its timer fired or the user asked for it.
+        if s.finder.waiting { s.look() }
         return
     }
     if s.finder.ready { return }
@@ -753,7 +798,7 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Close => s.close_inspector()
         .Ask { dialog } => {
             let run = dialog is .Run
-            s.dialog = move dialog
+            s.ask(move dialog)
             s.form.error = ""
             s.form.run_next = false
             if run { cmds.focus(IMAGE_ID) }
@@ -777,7 +822,7 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReadOnly { ix } => { if ix < s.form.mounts.len() { s.form.mounts[ix].read_only = !s.form.mounts[ix].read_only } }
         .Restart => s.form.restart = !s.form.restart
         .Find => {
-            s.finder = Finder { source: s.finder.source, looking: s.finder.looking, edits: s.finder.edits }
+            s.finder = Finder { source: s.finder.source, active: s.finder.active, edits: s.finder.edits }
             s.finder.clear()
             s.dialog = .Find
             s.push(.Images)
@@ -804,8 +849,37 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.busy.push(id.clone())
             s.push(.Change { input: .Lifecycle { op, id }, label: name })
         }
-        .Delete { page, items } => {
-            s.dialog = .Closed
+        .Confirm { serial } => {
+            if serial != s.confirmation { return }
+            if !(s.dialog is .Remove { .. } || s.dialog is .Replace { .. }) { return }
+            let pending = std.mem.replace<Dialog>(mut s.dialog, .Closed)
+            if pending is .Replace { id, path, sources, names } {
+                s.add_files(id, path, sources, names)
+                return
+            }
+            let .Remove { page, items } = pending else { return }
+            // A refresh can arrive while the removal dialog is open. Check the
+            // whole selection before marking any item busy.
+            if page == .Volumes {
+                if !s.volume_lists_ready() {
+                    s.notify(mut cmds, "Could not check volume usage. Nothing was removed. Refresh and try again.", .Info)
+                    return
+                }
+                for item in items {
+                    if !s.volumes.any({ volume => volume.name == item.id }) || !s.volume_users(item.id).is_empty() {
+                        s.notify(mut cmds, "Volume usage changed. Nothing was removed.", .Info)
+                        return
+                    }
+                }
+            }
+            if page == .Containers {
+                for item in items {
+                    if !s.rows.any({ row => row.id == item.id && row.state != "running" }) {
+                        s.notify(mut cmds, "The container list changed. Nothing was removed.", .Info)
+                        return
+                    }
+                }
+            }
             let names: Vec<str> = []
             for item in items {
                 if s.busy.contains(item.id) { continue }
@@ -825,7 +899,6 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             }
         }
         .Picked { pick, paths } => s.picked(pick, paths)
-        .Copying { input } => s.transfer(move input)
         .Browse { port } => {
             if s.demo {
                 s.notify(mut cmds, "Port $port is simulated. Real containers open in your browser.", .Info)
@@ -856,7 +929,8 @@ priv fn update(mut s: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Pasted { text } => s.pane_input(.Paste(text), s.now_ns)
         .Shell { event } => s.shell_event(event)
-        .Reopen => {
+        .Reopen { serial } => {
+            if s.tab != .Terminal || !(s.term is .Some(term) && term.ended && term.serial == serial) { return }
             s.close_shell()
             s.open_shell()
             cmds.focus(TERM_ID)

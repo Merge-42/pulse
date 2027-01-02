@@ -128,7 +128,9 @@ test "a shell closes with its inspector and can start again" {
         assert s.shell_box.len() == 1
         say(mut s, .Shell { event: .Ended { serial: 1 } })
         assert s.term is .Some(term) && term.ended
-        say(mut s, .Reopen)
+        output(mut s, "late output")
+        assert !screen(s).contains("late output")
+        say(mut s, .Reopen { serial: 1 })
         assert s.shell_box.len() == 2 && s.terms == 2
         say(mut s, .Close)
         assert s.shell_box[2] is .Close && (s.term is .None)
