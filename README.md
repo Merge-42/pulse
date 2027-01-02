@@ -135,11 +135,11 @@ Pulse sends a registry only two things: what you type in its search, and the nam
 
 ## 3. How the code fits together
 
-The window thread owns `App`. Read down either column to follow a request and back up to see how the result reaches `update`. The blue path handles container and image jobs. The green path keeps the terminal responsive while those jobs run.
+Start at [src/main.blood](src/main.blood) in the middle of the diagram. The window thread owns `App`. Above it, `view` builds widgets from that state and `update` handles messages. Below it, five workers handle jobs through `Engine`. A separate `Shells` worker keeps the terminal responsive during downloads and file copies.
 
-![Pulse architecture. The window sends jobs to five Engine workers and terminal orders to one Shells worker. Replies and shell events return as messages. Blood provides live or demo layers for both services.](docs/architecture.png)
+![Pulse components and their source files. The window exchanges orders and replies with job workers and terminal events with the shell worker. Each worker depends on a Blood service with live and demo layers.](docs/components.svg)
 
-Open [the interactive diagram](docs/architecture.html) in a browser from your checkout and choose a **Trace** to follow one action through the code. It works offline.
+To follow an action through the code, open [the interactive diagram](docs/architecture.html) in a browser from your checkout and choose a **Trace**. It works offline. For a quick comparison, see the [overview of all six lanes](docs/architecture.png).
 
 ### How a stats sample reaches a graph
 
